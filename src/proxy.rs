@@ -28,7 +28,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +66,11 @@ const HOP_BY_HOP: &[&str] = &[
     "keep-alive",
     "proxy-connection",
 ];
+
+/// One of the proxy's connection slots. Whatever serves a client connection holds a
+/// clone, including the tunnel that outlives the `CONNECT` request, so the limit counts
+/// open tunnels and not only connections still exchanging headers.
+type Slot = Arc<OwnedSemaphorePermit>;
 
 /// The proxy: a policy, a certificate authority, and the trust used for upstream TLS.
 #[derive(Debug)]
@@ -150,18 +155,18 @@ impl Proxy {
             };
             let proxy = self.clone();
             tokio::spawn(async move {
-                let _slot = slot;
-                proxy.client(stream, peer).await;
+                proxy.client(stream, peer, Arc::new(slot)).await;
             });
         }
     }
 
     /// One client connection: plain HTTP/1.1 carrying `CONNECT` or absolute-form requests.
-    async fn client(self: Arc<Self>, stream: TcpStream, peer: SocketAddr) {
+    async fn client(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
         let _ = stream.set_nodelay(true);
         let service = service_fn(move |req| {
             let proxy = self.clone();
-            async move { Ok::<_, std::convert::Infallible>(proxy.request(req, peer).await) }
+            let slot = slot.clone();
+            async move { Ok::<_, std::convert::Infallible>(proxy.request(req, peer, slot).await) }
         });
         let conn = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
@@ -175,7 +180,12 @@ impl Proxy {
         }
     }
 
-    async fn request(self: Arc<Self>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+    async fn request(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        slot: Slot,
+    ) -> Response<Body> {
         // Authenticate before anything else: no lookup, no parsing of the target.
         let Some(agent) = self.authenticate(req.headers()) else {
             stats::count("requests", 1, &[("decision", "unauthenticated")]);
@@ -192,7 +202,7 @@ impl Proxy {
         };
 
         if req.method() == Method::CONNECT {
-            self.connect(req, agent).await
+            self.connect(req, agent, slot).await
         } else if req.uri().scheme_str() == Some("http") {
             self.plain_http(req, agent).await
         } else {
@@ -312,7 +322,12 @@ impl Proxy {
         );
     }
 
-    async fn connect(self: Arc<Self>, req: Request<Incoming>, agent: Arc<Agent>) -> Response<Body> {
+    async fn connect(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        agent: Arc<Agent>,
+        slot: Slot,
+    ) -> Response<Body> {
         let target = req.uri().authority().map(http::uri::Authority::as_str);
         let Some((host, port)) = target.and_then(|t| parse_host_port(t).ok()) else {
             return text(StatusCode::BAD_REQUEST, "simp: CONNECT needs host:port\n");
@@ -350,6 +365,7 @@ impl Proxy {
                 host,
                 port,
                 ip,
+                slot,
             };
             tracing::info!(
                 agent = %tunnel.agent.name, host = %tunnel.host, address = %ip, port,
@@ -597,6 +613,8 @@ struct Tunnel {
     host: Host,
     port: u16,
     ip: IpAddr,
+    /// Held for as long as the tunnel, or a connection upgraded inside it, is open.
+    slot: Slot,
 }
 
 /// The upstream side of an intercepted tunnel. It belongs to one agent's tunnel and
@@ -745,6 +763,12 @@ async fn forward(
     } else {
         parts.uri = origin_form(&parts.uri);
         parts.version = Version::HTTP_11;
+        // Always from the tunnel, never the agent's copy: it was checked above, and
+        // setting it here means nothing done to the headers since can change it.
+        match HeaderValue::from_str(&tunnel.host.authority(tunnel.port, 443)) {
+            Ok(host) => parts.headers.insert(header::HOST, host),
+            Err(_) => return text(StatusCode::BAD_GATEWAY, "simp: the host cannot be sent\n"),
+        };
     }
 
     let result = link.send(Request::from_parts(parts, body)).await;
@@ -788,7 +812,7 @@ async fn forward(
     }
 
     if switching && let Some((_, client_side)) = upgrade {
-        switch_protocols(&mut response, protocol, client_side);
+        switch_protocols(&mut response, protocol, client_side, tunnel.slot.clone());
     }
     response.map(BodyExt::boxed)
 }
@@ -826,6 +850,7 @@ fn switch_protocols(
     response: &mut Response<Incoming>,
     protocol: Option<HeaderValue>,
     client_side: hyper::upgrade::OnUpgrade,
+    slot: Slot,
 ) {
     if let Some(protocol) = protocol {
         response.headers_mut().insert(header::UPGRADE, protocol);
@@ -835,6 +860,7 @@ fn switch_protocols(
     }
     let upstream_side = hyper::upgrade::on(response);
     tokio::spawn(async move {
+        let _slot = slot;
         if let (Ok(client), Ok(upstream)) = (client_side.await, upstream_side.await) {
             let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
@@ -879,6 +905,17 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        // A client cannot name end-to-end headers as hop-by-hop to have them removed
+        // after they were checked.
+        .filter(|name| {
+            ![
+                header::HOST,
+                header::CONTENT_LENGTH,
+                header::AUTHORIZATION,
+                header::COOKIE,
+            ]
+            .contains(name)
+        })
         .collect();
     // gRPC requires "te: trailers" end to end; it is the one TE value allowed in HTTP/2.
     let trailers = headers

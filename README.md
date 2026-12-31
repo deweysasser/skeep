@@ -72,6 +72,9 @@ replaced. If the upstream certificate does not verify, the request is not sent.
 - An agent can do anything its secrets allow at the hosts they are bound to. Narrow the credential at the provider.
 - An agent with a passthrough route can send out any data it holds.
 - Only response headers are searched for a reflected secret. Do not bind a secret to a host that echoes requests.
+- A rule on a host name judges the name the agent asked for. An agent with "all access" can reach the same server
+  by its address, and a passed-through connection is not inspected, so its TLS server name is not checked. To block
+  a destination for certain, write the `deny` rule with `cidr`.
 - Anyone who can read the configuration file has the secrets in it.
 - Simp controls only the traffic sent through it. The agent's network must have no other way out.
 

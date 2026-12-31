@@ -440,6 +440,31 @@ async fn a_request_for_another_host_inside_the_tunnel_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn connection_cannot_name_host_to_have_it_removed() {
+    let upstream = Upstream::start(true).await;
+    let simp = Simp::start("connhost", &config(&upstream, "connhost"));
+    let client = simp
+        .client("granted", &simp.ca_pem())
+        .http1_only()
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://localhost:{}/v1/models", upstream.port()))
+        .header("connection", "host, authorization, content-length")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let seen = json(response).await;
+    assert_eq!(
+        seen["headers"]["host"],
+        format!("localhost:{}", upstream.port()),
+        "{seen}"
+    );
+    assert_eq!(seen["headers"]["x-api-key"], format!("Key {CANARY}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_allow_rule_passes_bytes_through_untouched() {
     let upstream = Upstream::start(true).await;
     let simp = Simp::start("pass", &config(&upstream, "pass"));

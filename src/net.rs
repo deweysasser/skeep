@@ -25,11 +25,11 @@ impl Host {
         if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             return inner
                 .parse::<Ipv6Addr>()
-                .map(|ip| Self::Ip(canonical(IpAddr::V6(ip))))
+                .map(|ip| Self::Ip(unmapped(IpAddr::V6(ip))))
                 .map_err(|_| format!("{s:?} is not an IPv6 address"));
         }
         if let Ok(ip) = s.parse::<IpAddr>() {
-            return Ok(Self::Ip(canonical(ip)));
+            return Ok(Self::Ip(unmapped(ip)));
         }
         Ok(Self::Name(parse_name(s)?))
     }
@@ -192,10 +192,23 @@ impl Cidr {
                 .filter(|n| *n <= max && p.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| format!("{s:?} has an invalid prefix length"))?,
         };
-        Ok(Self { base, prefix })
+        // A range written in an IPv6 form that carries IPv4 is the IPv4 range, because
+        // that is how addresses are compared. One too wide to be an IPv4 range would
+        // silently match nothing, so it is refused.
+        match canonical(base) {
+            unwrapped if unwrapped == base => Ok(Self { base, prefix }),
+            unwrapped if prefix >= 96 => Ok(Self {
+                base: unwrapped,
+                prefix: prefix - 96,
+            }),
+            _ => Err(format!(
+                "{s:?} is wider than the IPv4 range it stands for; write it as IPv4"
+            )),
+        }
     }
 
-    /// Whether `ip` is in the range. An IPv4-mapped IPv6 address is judged as IPv4.
+    /// Whether `ip` is in the range. An IPv6 address that carries an IPv4 one is judged
+    /// as that IPv4 address.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.base, canonical(ip)) {
@@ -222,13 +235,31 @@ impl fmt::Display for Cidr {
     }
 }
 
-/// Unwraps an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to the IPv4 address inside.
-#[must_use]
-pub fn canonical(ip: IpAddr) -> IpAddr {
+/// Unwraps an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`), which is the same
+/// destination as the IPv4 address inside. This is the form a host is kept in.
+fn unmapped(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
     }
+}
+
+/// Unwraps an IPv6 address that only carries an IPv4 one to the IPv4 address inside:
+/// IPv4-mapped (`::ffff:a.b.c.d`) and the NAT64 well-known prefix (`64:ff9b::/96`).
+///
+/// Rules and the public-address check both judge the unwrapped address, so writing an
+/// IPv4 destination in an IPv6 form gets the same answer.
+#[must_use]
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = ip else { return ip };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return IpAddr::V4(v4);
+    }
+    let s = v6.segments();
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return IpAddr::V4(Ipv4Addr::from(u32::from(s[6]) << 16 | u32::from(s[7])));
+    }
+    ip
 }
 
 /// Whether `ip` is a public address: one positively known to be globally routable.
@@ -267,11 +298,6 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
-    // NAT64 well-known prefix 64:ff9b::/96 reaches the IPv4 address in the last 32 bits.
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let v4 = u32::from(s[6]) << 16 | u32::from(s[7]);
-        return is_public_v4(Ipv4Addr::from(v4));
-    }
     // Global unicast is 2000::/3. Inside it, these are not ordinary destinations:
     let global_unicast = s[0] & 0xe000 == 0x2000;
     let special = match s[0] {
@@ -402,11 +428,19 @@ mod tests {
         assert!(!Cidr::parse("192.0.2.7").unwrap().contains(ip("192.0.2.8")));
         assert!(Cidr::parse("fd00::/8").unwrap().contains(ip("fd12::1")));
         assert!(Cidr::parse("::/0").unwrap().contains(ip("2606:4700::1")));
+        // An IPv4 destination written in an IPv6 form is still in the IPv4 range.
+        assert!(c.contains(ip("64:ff9b::a01:203")), "NAT64");
+        for mapped in ["::ffff:10.0.0.0/104", "64:ff9b::a00:0/104"] {
+            let m = Cidr::parse(mapped).unwrap();
+            assert_eq!(m.to_string(), "10.0.0.0/8", "{mapped}");
+            assert!(m.contains(ip("10.9.9.9")), "{mapped}");
+        }
         for bad in [
             "10.0.0.0/33",
             "::/129",
             "10.0.0.0/",
             "10.0.0.0/+8",
+            "::ffff:0.0.0.0/64",
             "a/8",
             "",
         ] {

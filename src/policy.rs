@@ -311,11 +311,19 @@ impl Binding {
 /// upstream server may read it as a different path from the one compared here.
 fn path_is_under(path: &str, prefix: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    let tricky = path.split('/').any(|seg| seg == "." || seg == "..")
-        || lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-        || path.contains('\\');
+    // Everything a server might read differently from the comparison below: dot
+    // segments, an empty segment, path parameters (";"), a backslash, and the encoded
+    // forms of ".", "/", "\\", ";" and "%" itself (which would hide a second encoding).
+    let inner = path.strip_prefix('/').unwrap_or(path);
+    let inner = inner.strip_suffix('/').unwrap_or(inner);
+    let tricky = (!inner.is_empty()
+        && inner
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".."))
+        || path.contains([';', '\\'])
+        || ["%2e", "%2f", "%5c", "%3b", "%25"]
+            .iter()
+            .any(|encoded| lower.contains(encoded));
     if tricky {
         return false;
     }
@@ -556,6 +564,20 @@ mod tests {
         assert_eq!(names("/v1/../v2/x"), Vec::<String>::new());
         assert_eq!(names("/v1/%2e%2e/v2"), Vec::<String>::new());
         assert_eq!(names("/v1/a%2Fb"), Vec::<String>::new());
+        // Forms a server might read as a different path from the one compared.
+        for tricky in [
+            "/v1/..;/v2/x",
+            "/v1;x=1/models",
+            "/v1/%252e%252e/v2",
+            "/v1/a%3Bb",
+            "/v1//models",
+            "//v1/models",
+            "/v1/a\\b",
+        ] {
+            assert_eq!(names(tricky), Vec::<String>::new(), "{tricky}");
+        }
+        assert_eq!(names("/v1/"), ["v1"]);
+        assert_eq!(names("/v1/a%20b"), ["v1"]);
         assert!(
             a.injections(&host("evil.example.net"), 443, &Method::GET, "/v1")
                 .is_empty()
