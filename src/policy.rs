@@ -11,7 +11,7 @@ use std::sync::Arc;
 use http::Method;
 use http::header::{HeaderName, HeaderValue};
 
-use crate::net::{Cidr, Host, HostPattern, is_public};
+use crate::net::{Cidr, Host, HostPattern, canonical, is_public};
 use crate::secret::{Secret, TokenHash};
 
 /// Everything the data plane needs to judge a request.
@@ -187,6 +187,9 @@ impl Policy {
 impl Rule {
     fn applies(&self, agent: &str, host: &Host, addr: IpAddr, port: u16) -> bool {
         let target = match &self.target {
+            // A rule that names an address is about that address, however the agent
+            // wrote it (IPv4-mapped, NAT64) and whatever name resolved to it.
+            Target::Host(HostPattern::Exact(Host::Ip(ip))) => canonical(*ip) == canonical(addr),
             Target::Host(pattern) => pattern.matches(host),
             Target::Cidr(cidr) => cidr.contains(addr),
         };
@@ -502,6 +505,30 @@ mod tests {
         assert!(matches!(
             by_address.decide(&a, &host("api.example.com"), ip(PUBLIC), 443),
             Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn a_rule_naming_an_address_judges_the_address_however_it_is_written() {
+        let a = agent("a", true, vec![]);
+        let policy = Policy::new(vec![], vec![rule(Action::Deny, "203.0.114.5", None)]).unwrap();
+        for (target, addr) in [
+            ("203.0.114.5", "203.0.114.5"),
+            ("[64:ff9b::cb00:7205]", "64:ff9b::cb00:7205"),
+            ("[::ffff:203.0.114.5]", "203.0.114.5"),
+            ("some.name.example", "203.0.114.5"),
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&a, &host(target), ip(addr), 443),
+                    Decision::Deny(_)
+                ),
+                "{target}"
+            );
+        }
+        assert!(matches!(
+            policy.decide(&a, &host("203.0.114.6"), ip("203.0.114.6"), 443),
+            Decision::Passthrough(_)
         ));
     }
 
