@@ -24,7 +24,7 @@ Design decisions:
 
 
 Useful features:
-- 1Password and VaultWarden integration -- you can make secrets available via existing secrets management systems
+- 1Password and other future vault integration -- you can make secrets available via existing secrets management systems
 - OIDC client -- one of the first class features is the SIMP.  A user can log in to e.g. Google or GitHub with OIDC and grant use of those secrets to an agent
 
 
@@ -54,3 +54,5 @@ An agent may:
 - private addresses (RFC 1918) are restricted unless specifically allowed
 
 We should have shortcuts for e.g. the attached tailnet, if one exists.
+
+There MUST be a fully capable API to manage all pieces.  We will want the ability to dynamically create agents, and also dynamically assign them a set of secrets (e.g. the Anthropic key).  While users *may* create agents, I imagine that almost all will be created by automation.
