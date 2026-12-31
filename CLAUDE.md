@@ -4,9 +4,72 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Pre-implementation. The repository holds only the design, in `wiki/Design.md` (`wiki/` is an Obsidian vault). There is
-no code, build, or test setup yet, and no language or stack has been chosen. When those exist, add the build, lint and
-test commands here.
+Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, configured from one TOML file. There is no
+store, management API, UI, user model or OIDC yet. `README.md` lists what works and what does not.
+
+Rust, started from the `deweysasser/rust-program` template (git remote `template`). Keep the template's behaviour (CLI
+and logging flags, metrics, Makefile targets, CI, image, release process); adding to it is fine, changing or removing
+any of it needs Dewey's OK first. Decided departures: the licence is AGPL-3.0, not the template's MIT; the template's
+`hello` command is replaced by `serve` (the default), `check` and `token`. The store will be SQLite.
+
+Treat the entire project as a security surface, and every agent as hostile. `wiki/Spec.md` §11 lists the rules the
+code must follow (fail closed, secret values in a type that cannot be logged, limits everywhere, and so on); they apply
+from the first line, not as later hardening.
+
+## Commands
+
+```bash
+make              # release build
+make test         # cargo test
+make vet          # cargo fmt --check + clippy --all-targets -D warnings (pedantic is on)
+make deny         # cargo-deny (install with `make tools`)
+cargo test --test proxy                  # end-to-end proxy tests only
+cargo test -- injects_the_secret         # one test by name
+cargo run -- check --config simp.toml    # validate a configuration
+```
+
+`cargo` is in `~/.cargo/bin`, which is not always on `PATH` in this environment.
+
+## Code layout
+
+Template modules (`main.rs`, `lib.rs`, `cli.rs`, `logging.rs`, `stats/`, `io.rs`, `signals.rs`) are as the template's
+own notes describe: `App::new` parses and builds the logger, `App::run` runs a `commands::Run`, logs go to stderr and
+program output to stdout, nothing but `main.rs` touches global state.
+
+The proxy is layered so that every decision is a pure function that can be tested without a socket:
+
+- **`secret.rs`**: `Secret` (no `Display`, `Debug` prints `[redacted]`, wiped on drop, bytes only through `expose()`),
+  `TokenHash` (SHA-256, constant-time compare). Anything that is a credential uses these types; that is what keeps
+  values out of logs.
+- **`net.rs`**: `Host`, `HostPattern`, `Cidr`, and `is_public`, the allowlist that decides what "all access" may
+  reach. Raw strings from agents or configuration are parsed into these at the edge and go no further.
+- **`policy.rs`**: `Policy`, an immutable snapshot. `Policy::decide(agent, host, addr, port)` gives deny, passthrough or
+  intercept; `Agent::injections(host, port, method, path)` gives the secrets for one request. `Policy::new` refuses two
+  bindings that could write the same header on the same request.
+- **`config.rs`**: TOML to `Policy`. Errors name the field and never quote a value.
+- **`ca.rs`**: loads or creates the CA, mints leaf certificates, caches a `rustls::ServerConfig` per host and protocol.
+- **`proxy.rs`**: the listener. `request` authenticates, then `connect` (or `plain_http`) calls `open`, which resolves
+  once, judges each address and connects to the first allowed one. Passthrough is `copy_bidirectional`. `intercept`
+  reads the client's TLS hello, opens verified TLS upstream offering the same protocols, finishes the client handshake
+  with the protocol the upstream chose, and runs `forward` per request: check the request names the tunnel's host,
+  strip hop-by-hop headers, inject, send on the tunnel's own upstream connection, redact reflected secrets from
+  response headers.
+
+Things that are easy to get wrong here:
+
+- The upstream connection of an intercepted tunnel belongs to that tunnel. Do not add a shared connection pool.
+- `forward` must refuse (`421`) before looking up injections when `Host`/`:authority` differs from the `CONNECT` target.
+- Nothing may be forwarded when a step fails. There is no "send it without the secret" path.
+- Before authentication the proxy parses headers and nothing else: no DNS, no target parsing.
+
+## Testing
+
+- Unit tests sit beside the code. `net.rs` and `policy.rs` hold the address and decision tables; add a row there when
+  a rule changes.
+- `tests/proxy.rs` runs the whole program in-process (`Simp::start`), a real TLS upstream (`Upstream::start`) and
+  reqwest as the agent. It uses a canary secret and asserts that neither it nor the agent token appears in the logs.
+  New behaviour in `proxy.rs` needs a test here.
+- `tests/app.rs`, `binary.rs`, `stats.rs`, `logging.rs` are the template's, adapted to the `check` and `token` commands.
 
 `wiki/Design.md` is the source of truth for intent. Read it before proposing architecture, and update it when a design
 decision changes. `wiki/Spec.md` is a draft elaboration of it: much of it is proposal, not decision, and it lists its
@@ -45,6 +108,7 @@ These shape most implementation choices:
 - **User authentication is delegated to OIDC.** Do not build local user authn.
 - **OIDC is also a secret source.** A user can log in to a provider such as Google or GitHub and grant an agent the use
   of the resulting credentials.
-- **External secret stores**: 1Password and VaultWarden integration, at both system (admin) and user level.
+- **External secret stores**: 1Password integration, at both system (admin) and user level.
+  VaultWarden is wanted later, not now.
 - **Threat model**: secrets stored in the proxy must stay out of logs and away from agents. Hiding them from an admin
   is explicitly a non-goal.

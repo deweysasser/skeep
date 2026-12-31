@@ -3,7 +3,7 @@
 
 ARG RUST_VERSION=1.100.1
 FROM rust:${RUST_VERSION}-alpine AS builder
-ARG PROGRAM=rust-program
+ARG PROGRAM=simp
 # build.rs embeds this; there is no git checkout in the build context.
 ARG VERSION=development
 

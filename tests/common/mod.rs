@@ -1,8 +1,8 @@
 //! Runs the program in-process with captured output.
 #![allow(dead_code)] // each test crate uses a different subset
 
-use rust_program::App;
-use rust_program::io::Io;
+use simp::App;
+use simp::io::Io;
 use tokio_util::sync::CancellationToken;
 
 /// The result of one run: exit code, stdout, stderr.
@@ -18,7 +18,7 @@ pub struct Run {
 /// so tests can run in parallel.
 pub fn run(args: &[&str]) -> Run {
     let (io, stdout, stderr) = Io::captured();
-    let command_line = std::iter::once("rust-program").chain(args.iter().copied());
+    let command_line = std::iter::once("simp").chain(args.iter().copied());
     let code = match App::new(command_line, io) {
         Err(code) => code,
         Ok(app) => {
@@ -48,4 +48,11 @@ pub fn json_lines(stderr: &str) -> Vec<serde_json::Map<String, serde_json::Value
             other => panic!("not a JSON object: {line:?} ({other:?})"),
         })
         .collect()
+}
+
+/// Writes an empty configuration file, which is valid: a proxy that allows nothing.
+pub fn empty_config(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("simp-{name}-{}.toml", std::process::id()));
+    std::fs::write(&path, "").expect("write config");
+    path
 }

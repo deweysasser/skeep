@@ -2,10 +2,16 @@
 //! program in-process with captured output. `main.rs` only installs the logger,
 //! starts the Tokio runtime and handles signals.
 
+pub mod ca;
 pub mod cli;
 pub mod commands;
+pub mod config;
 pub mod io;
 pub mod logging;
+pub mod net;
+pub mod policy;
+pub mod proxy;
+pub mod secret;
 pub mod signals;
 pub mod stats;
 

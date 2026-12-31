@@ -1,0 +1,662 @@
+//! Who may reach what, and which secret goes where.
+//!
+//! A [`Policy`] is an immutable snapshot. The proxy asks it two questions: may this
+//! agent connect to this endpoint ([`Policy::decide`]), and which secrets belong in
+//! this request ([`Agent::injections`]). Both are pure functions of the snapshot.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use http::Method;
+use http::header::{HeaderName, HeaderValue};
+
+use crate::net::{Cidr, Host, HostPattern, is_public};
+use crate::secret::{Secret, TokenHash};
+
+/// Everything the data plane needs to judge a request.
+#[derive(Debug, Default)]
+pub struct Policy {
+    agents: HashMap<String, Arc<Agent>>,
+    rules: Vec<Rule>,
+}
+
+/// An agent and what it has been granted.
+#[derive(Debug)]
+pub struct Agent {
+    pub name: String,
+    pub token: TokenHash,
+    /// May reach any public address.
+    pub all_access: bool,
+    pub secrets: Vec<Arc<SecretDef>>,
+}
+
+/// A secret and where it is injected.
+#[derive(Debug)]
+pub struct SecretDef {
+    pub name: String,
+    pub value: Secret,
+    pub bindings: Vec<Binding>,
+}
+
+/// Where one secret applies and how it is written into a request.
+#[derive(Debug, Clone)]
+pub struct Binding {
+    pub host: HostPattern,
+    pub port: u16,
+    /// Applies to this path and everything below it. `None` is every path.
+    pub path_prefix: Option<String>,
+    /// `None` is every method.
+    pub methods: Option<Vec<Method>>,
+    pub header: HeaderName,
+    /// The header value is `prefix`, the secret, `suffix`.
+    pub prefix: String,
+    pub suffix: String,
+}
+
+/// A network rule, independent of any secret.
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub action: Action,
+    pub target: Target,
+    /// `None` is every port.
+    pub ports: Option<Vec<u16>>,
+    /// `None` is every agent.
+    pub agents: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    Host(HostPattern),
+    Cidr(Cidr),
+}
+
+/// What to do with a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Refuse. The text is shown to the agent and logged.
+    Deny(String),
+    /// Relay bytes without reading them.
+    Passthrough(Reason),
+    /// Terminate TLS and inject.
+    Intercept,
+}
+
+/// Why a connection was allowed through untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// Index of the allow rule.
+    Rule(usize),
+    AllAccess,
+}
+
+/// One header to set on an upstream request.
+#[derive(Debug)]
+pub struct Injection<'a> {
+    pub secret: &'a SecretDef,
+    pub binding: &'a Binding,
+}
+
+impl Policy {
+    /// Builds a snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when an agent name repeats, or when two bindings granted to
+    /// one agent could write the same header on the same request.
+    pub fn new(agents: Vec<Agent>, rules: Vec<Rule>) -> Result<Self, String> {
+        let mut map = HashMap::new();
+        for agent in agents {
+            agent.check_conflicts()?;
+            let name = agent.name.clone();
+            if map.insert(name.clone(), Arc::new(agent)).is_some() {
+                return Err(format!("agent {name:?} is defined twice"));
+            }
+        }
+        Ok(Self { agents: map, rules })
+    }
+
+    /// The agent that `name` and `token` identify, if both are right.
+    ///
+    /// An unknown name still costs one hash comparison, so timing does not tell a
+    /// caller which names exist.
+    #[must_use]
+    pub fn authenticate(&self, name: &str, token: &Secret) -> Option<Arc<Agent>> {
+        match self.agents.get(name) {
+            Some(agent) if agent.token.matches(token) => Some(agent.clone()),
+            Some(_) => None,
+            None => {
+                let _ = TokenHash::ZERO.matches(token);
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn agent_count(&self) -> usize {
+        self.agents.len()
+    }
+
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Judges a connection from `agent` to `host` at the resolved address `addr`.
+    ///
+    /// First match wins: an explicit deny; a secret bound to this host and port; an
+    /// explicit allow; "all access" to a public address; otherwise deny.
+    #[must_use]
+    pub fn decide(&self, agent: &Agent, host: &Host, addr: IpAddr, port: u16) -> Decision {
+        let applies = |rule: &Rule| rule.applies(&agent.name, host, addr, port);
+
+        if let Some(i) = self
+            .rules
+            .iter()
+            .position(|r| r.action == Action::Deny && applies(r))
+        {
+            return Decision::Deny(format!("denied by rule {}", i + 1));
+        }
+        if agent.has_binding_for(host, port) {
+            return Decision::Intercept;
+        }
+        if let Some(i) = self
+            .rules
+            .iter()
+            .position(|r| r.action == Action::Allow && applies(r))
+        {
+            return Decision::Passthrough(Reason::Rule(i));
+        }
+        if agent.all_access {
+            return if is_public(addr) {
+                Decision::Passthrough(Reason::AllAccess)
+            } else {
+                Decision::Deny(format!("{addr} is a private address and no rule allows it"))
+            };
+        }
+        Decision::Deny("no secret or rule approves this endpoint".into())
+    }
+}
+
+impl Rule {
+    fn applies(&self, agent: &str, host: &Host, addr: IpAddr, port: u16) -> bool {
+        let target = match &self.target {
+            Target::Host(pattern) => pattern.matches(host),
+            Target::Cidr(cidr) => cidr.contains(addr),
+        };
+        target
+            && self.ports.as_ref().is_none_or(|p| p.contains(&port))
+            && self
+                .agents
+                .as_ref()
+                .is_none_or(|a| a.iter().any(|n| n == agent))
+    }
+}
+
+impl Agent {
+    fn has_binding_for(&self, host: &Host, port: u16) -> bool {
+        self.secrets
+            .iter()
+            .flat_map(|s| &s.bindings)
+            .any(|b| b.port == port && b.host.matches(host))
+    }
+
+    /// The secrets to inject into a request to `host:port` with this method and path.
+    #[must_use]
+    pub fn injections(
+        &self,
+        host: &Host,
+        port: u16,
+        method: &Method,
+        path: &str,
+    ) -> Vec<Injection<'_>> {
+        self.secrets
+            .iter()
+            .flat_map(|secret| {
+                secret
+                    .bindings
+                    .iter()
+                    .filter(|b| b.matches(host, port, method, path))
+                    .map(move |binding| Injection { secret, binding })
+            })
+            .collect()
+    }
+
+    fn check_conflicts(&self) -> Result<(), String> {
+        let all: Vec<(&SecretDef, &Binding)> = self
+            .secrets
+            .iter()
+            .flat_map(|s| s.bindings.iter().map(move |b| (s.as_ref(), b)))
+            .collect();
+        for (i, (sa, a)) in all.iter().enumerate() {
+            for (sb, b) in &all[i + 1..] {
+                if a.conflicts_with(b) {
+                    return Err(format!(
+                        "agent {:?}: secrets {:?} and {:?} would both set header {:?} on \
+                         requests to {}:{}",
+                        self.name, sa.name, sb.name, a.header, a.host, a.port
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Binding {
+    fn matches(&self, host: &Host, port: u16, method: &Method, path: &str) -> bool {
+        // Never on TRACE: the server would echo the secret back in the response body.
+        method != Method::TRACE
+            && self.port == port
+            && self.host.matches(host)
+            && self.methods.as_ref().is_none_or(|m| m.contains(method))
+            && self
+                .path_prefix
+                .as_ref()
+                .is_none_or(|prefix| path_is_under(path, prefix))
+    }
+
+    /// Whether some request could match both bindings and get the same header from each.
+    fn conflicts_with(&self, other: &Self) -> bool {
+        let paths_overlap = match (&self.path_prefix, &other.path_prefix) {
+            (Some(a), Some(b)) => path_is_under(a, b) || path_is_under(b, a),
+            _ => true,
+        };
+        let methods_overlap = match (&self.methods, &other.methods) {
+            (Some(a), Some(b)) => a.iter().any(|m| b.contains(m)),
+            _ => true,
+        };
+        self.header == other.header
+            && self.port == other.port
+            && self.host.overlaps(&other.host)
+            && paths_overlap
+            && methods_overlap
+    }
+
+    /// The header value carrying `secret`, marked sensitive so it is kept out of
+    /// HTTP/2 compression tables and out of `Debug` output.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the secret holds bytes that cannot go in a header, such as a line
+    /// break. The message does not contain the value.
+    pub fn header_value(&self, secret: &Secret) -> Result<HeaderValue, &'static str> {
+        let value = secret.expose();
+        if value.is_empty() || value.iter().any(|b| !(0x20..0x7f).contains(b)) {
+            return Err("the secret is empty or contains bytes that are not allowed in a header");
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(
+            self.prefix.len() + value.len() + self.suffix.len(),
+        ));
+        bytes.extend_from_slice(self.prefix.as_bytes());
+        bytes.extend_from_slice(value);
+        bytes.extend_from_slice(self.suffix.as_bytes());
+        let mut header = HeaderValue::from_bytes(&bytes)
+            .map_err(|_| "the secret cannot be written as a header value")?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+}
+
+/// Whether `path` is `prefix` or below it, by whole segments: `/v1` covers `/v1` and
+/// `/v1/x`, not `/v10`.
+///
+/// A path with dot segments or an encoded dot or slash never matches, because the
+/// upstream server may read it as a different path from the one compared here.
+fn path_is_under(path: &str, prefix: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let tricky = path.split('/').any(|seg| seg == "." || seg == "..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || path.contains('\\');
+    if tricky {
+        return false;
+    }
+    let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(name: &str, host: &str, port: u16, path: Option<&str>) -> Arc<SecretDef> {
+        Arc::new(SecretDef {
+            name: name.into(),
+            value: Secret::new(b"s3cr3t".to_vec()),
+            bindings: vec![Binding {
+                host: HostPattern::parse(host).unwrap(),
+                port,
+                path_prefix: path.map(Into::into),
+                methods: None,
+                header: HeaderName::from_static("authorization"),
+                prefix: "Bearer ".into(),
+                suffix: String::new(),
+            }],
+        })
+    }
+
+    fn agent(name: &str, all_access: bool, secrets: Vec<Arc<SecretDef>>) -> Agent {
+        Agent {
+            name: name.into(),
+            token: TokenHash::of(&Secret::new(format!("token-{name}").into_bytes())),
+            all_access,
+            secrets,
+        }
+    }
+
+    fn rule(action: Action, target: &str, ports: Option<Vec<u16>>) -> Rule {
+        let target = if target.contains('/') {
+            Target::Cidr(Cidr::parse(target).unwrap())
+        } else {
+            Target::Host(HostPattern::parse(target).unwrap())
+        };
+        Rule {
+            action,
+            target,
+            ports,
+            agents: None,
+        }
+    }
+
+    fn host(s: &str) -> Host {
+        Host::parse(s).unwrap()
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    const PUBLIC: &str = "93.184.216.34";
+
+    #[test]
+    fn authentication_needs_the_right_name_and_token() {
+        let policy = Policy::new(
+            vec![agent("a", false, vec![]), agent("b", false, vec![])],
+            vec![],
+        )
+        .unwrap();
+        let token = |s: &str| Secret::new(s.as_bytes().to_vec());
+        assert_eq!(
+            policy.authenticate("a", &token("token-a")).unwrap().name,
+            "a"
+        );
+        assert!(policy.authenticate("a", &token("token-b")).is_none());
+        assert!(policy.authenticate("a", &token("")).is_none());
+        assert!(policy.authenticate("nobody", &token("token-a")).is_none());
+        assert!(policy.authenticate("", &token("")).is_none());
+    }
+
+    #[test]
+    fn default_is_deny() {
+        let a = agent("a", false, vec![]);
+        let policy = Policy::default();
+        assert!(matches!(
+            policy.decide(&a, &host("example.com"), ip(PUBLIC), 443),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn a_secret_approves_its_endpoint_and_only_that() {
+        let a = agent("a", false, vec![secret("s", "api.example.com", 443, None)]);
+        let policy = Policy::default();
+        assert_eq!(
+            policy.decide(&a, &host("api.example.com"), ip(PUBLIC), 443),
+            Decision::Intercept
+        );
+        assert!(matches!(
+            policy.decide(&a, &host("api.example.com"), ip(PUBLIC), 8443),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide(&a, &host("other.example.com"), ip(PUBLIC), 443),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn all_access_reaches_public_addresses_only() {
+        let a = agent("a", true, vec![]);
+        let policy = Policy::default();
+        assert_eq!(
+            policy.decide(&a, &host("example.com"), ip(PUBLIC), 443),
+            Decision::Passthrough(Reason::AllAccess)
+        );
+        for private in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&a, &host("example.com"), ip(private), 443),
+                    Decision::Deny(_)
+                ),
+                "all access must not reach {private}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_rules_open_private_addresses() {
+        let a = agent("a", false, vec![]);
+        let policy = Policy::new(
+            vec![],
+            vec![
+                rule(Action::Allow, "10.0.0.0/8", Some(vec![22])),
+                rule(Action::Allow, "*.lan", None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            policy.decide(&a, &host("box"), ip("10.1.1.1"), 22),
+            Decision::Passthrough(Reason::Rule(0))
+        );
+        assert!(matches!(
+            policy.decide(&a, &host("box"), ip("10.1.1.1"), 23),
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            policy.decide(&a, &host("nas.lan"), ip("192.168.1.5"), 445),
+            Decision::Passthrough(Reason::Rule(1))
+        );
+    }
+
+    #[test]
+    fn deny_beats_everything() {
+        let a = agent("a", true, vec![secret("s", "api.example.com", 443, None)]);
+        let policy = Policy::new(
+            vec![],
+            vec![
+                rule(Action::Allow, "*.example.com", None),
+                rule(Action::Deny, "*.example.com", None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            policy.decide(&a, &host("api.example.com"), ip(PUBLIC), 443),
+            Decision::Deny("denied by rule 2".into())
+        );
+        let by_address =
+            Policy::new(vec![], vec![rule(Action::Deny, "93.184.216.0/24", None)]).unwrap();
+        assert!(matches!(
+            by_address.decide(&a, &host("api.example.com"), ip(PUBLIC), 443),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn a_secret_wins_over_an_allow_rule() {
+        let a = agent("a", false, vec![secret("s", "api.example.com", 443, None)]);
+        let policy = Policy::new(vec![], vec![rule(Action::Allow, "*.example.com", None)]).unwrap();
+        assert_eq!(
+            policy.decide(&a, &host("api.example.com"), ip(PUBLIC), 443),
+            Decision::Intercept
+        );
+    }
+
+    #[test]
+    fn rules_can_name_agents() {
+        let mut r = rule(Action::Allow, "example.com", None);
+        r.agents = Some(vec!["a".into()]);
+        let policy = Policy::new(vec![], vec![r]).unwrap();
+        assert!(matches!(
+            policy.decide(
+                &agent("a", false, vec![]),
+                &host("example.com"),
+                ip(PUBLIC),
+                443
+            ),
+            Decision::Passthrough(_)
+        ));
+        assert!(matches!(
+            policy.decide(
+                &agent("b", false, vec![]),
+                &host("example.com"),
+                ip(PUBLIC),
+                443
+            ),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn injections_follow_host_port_and_path() {
+        let a = agent(
+            "a",
+            false,
+            vec![
+                secret("v1", "api.example.com", 443, Some("/v1")),
+                secret("v2", "api.example.com", 443, Some("/v2/")),
+            ],
+        );
+        let names = |path: &str| -> Vec<String> {
+            a.injections(&host("api.example.com"), 443, &Method::GET, path)
+                .iter()
+                .map(|i| i.secret.name.clone())
+                .collect()
+        };
+        assert_eq!(names("/v1"), ["v1"]);
+        assert_eq!(names("/v1/models"), ["v1"]);
+        assert_eq!(names("/v2/x"), ["v2"]);
+        assert_eq!(names("/v10"), Vec::<String>::new());
+        assert_eq!(names("/"), Vec::<String>::new());
+        assert_eq!(names("/v1/../v2/x"), Vec::<String>::new());
+        assert_eq!(names("/v1/%2e%2e/v2"), Vec::<String>::new());
+        assert_eq!(names("/v1/a%2Fb"), Vec::<String>::new());
+        assert!(
+            a.injections(&host("evil.example.net"), 443, &Method::GET, "/v1")
+                .is_empty()
+        );
+        assert!(
+            a.injections(&host("api.example.com"), 8443, &Method::GET, "/v1")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn method_limits_apply() {
+        let mut s = SecretDef {
+            name: "s".into(),
+            value: Secret::new(b"x".to_vec()),
+            bindings: secret("s", "a.com", 443, None).bindings.clone(),
+        };
+        s.bindings[0].methods = Some(vec![Method::GET]);
+        let a = agent("a", false, vec![Arc::new(s)]);
+        assert_eq!(
+            a.injections(&host("a.com"), 443, &Method::GET, "/").len(),
+            1
+        );
+        assert!(
+            a.injections(&host("a.com"), 443, &Method::POST, "/")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn trace_never_gets_a_secret() {
+        let a = agent("a", false, vec![secret("s", "a.com", 443, None)]);
+        assert_eq!(
+            a.injections(&host("a.com"), 443, &Method::GET, "/").len(),
+            1
+        );
+        assert!(
+            a.injections(&host("a.com"), 443, &Method::TRACE, "/")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn conflicting_grants_are_refused() {
+        let conflict = agent(
+            "a",
+            false,
+            vec![
+                secret("one", "api.example.com", 443, None),
+                secret("two", "*.example.com", 443, Some("/v1")),
+            ],
+        );
+        let err = Policy::new(vec![conflict], vec![]).unwrap_err();
+        assert!(err.contains("one") && err.contains("two"), "{err}");
+
+        let fine = agent(
+            "a",
+            false,
+            vec![
+                secret("one", "api.example.com", 443, Some("/v1")),
+                secret("two", "api.example.com", 443, Some("/v2")),
+                secret("three", "api.example.com", 8443, None),
+            ],
+        );
+        assert!(Policy::new(vec![fine], vec![]).is_ok());
+    }
+
+    #[test]
+    fn duplicate_agents_are_refused() {
+        let err = Policy::new(
+            vec![agent("a", false, vec![]), agent("a", true, vec![])],
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn header_values_are_built_and_marked_sensitive() {
+        let s = secret("s", "a.com", 443, None);
+        let value = s.bindings[0].header_value(&s.value).unwrap();
+        assert_eq!(value.as_bytes(), b"Bearer s3cr3t");
+        assert!(value.is_sensitive());
+        assert!(!format!("{value:?}").contains("s3cr3t"));
+    }
+
+    #[test]
+    fn secrets_that_would_break_a_header_are_refused() {
+        let s = secret("s", "a.com", 443, None);
+        for bad in [
+            "",
+            "a\r\nX-Evil: 1",
+            "a\nb",
+            "a\0b",
+            "caf\u{e9}",
+            "tab\there",
+        ] {
+            let err = s.bindings[0]
+                .header_value(&Secret::new(bad.as_bytes().to_vec()))
+                .unwrap_err();
+            assert!(!err.contains("Evil"), "the error must not quote the value");
+        }
+    }
+}

@@ -1,35 +1,49 @@
 [package]
-name = "rust-program"
+name = "simp"
 # Builds take their version from git (see build.rs); this is the fallback.
 version = "0.0.0"
 edition = "2024"
-description = "A Rust CLI program."
-license = "MIT"
+description = "Secret-injecting egress proxy for AI agents."
+license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+aws-lc-rs = "1.20.0"
+base64 = "0.23.1"
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
+http = "1.6.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["server", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["server", "http1", "client", "http2"] }
+hyper-util = { version = "0.1.22", features = ["http1", "http2", "server-auto", "tokio"] }
 jiff = "1.1.1"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"] }
 prometheus = { version = "0.14.0", default-features = false, features = ["process"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "blocking"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "time", "process", "io-util", "sync"] }
+time = "0.3.55"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "time", "process", "io-util", "sync", "net", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = "0.7.20"
+toml = "1.2.3"
 tracing = "0.1.45"
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json", "tracing-log"] }
+zeroize = "1.9.2"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
 log = "0.4.35"
 predicates = "3.1.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 
 [profile.release]
 lto = true

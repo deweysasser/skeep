@@ -1,6 +1,8 @@
 //! Commands. Each implements [`Run`].
 
-pub mod hello;
+pub mod check;
+pub mod serve;
+pub mod token;
 
 use std::future::Future;
 use std::pin::Pin;

@@ -1,0 +1,948 @@
+//! The data plane: the forward proxy that agents connect to.
+//!
+//! An agent sends `CONNECT host:port` with its token in `Proxy-Authorization`. The
+//! proxy resolves the host once, asks the policy what to do with that address, and
+//! then either refuses, relays bytes untouched (passthrough), or terminates TLS,
+//! injects the agent's secrets into each request and forwards it over its own
+//! verified TLS connection (intercept).
+//!
+//! Every error path refuses the request. Nothing is ever forwarded "without the
+//! secret instead".
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow};
+use base64::Engine;
+use bytes::Bytes;
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::ClientConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls_pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Semaphore};
+use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
+use tokio_util::sync::CancellationToken;
+
+use crate::ca::{Alpn, Authority};
+use crate::net::{Host, canonical, parse_host_port};
+use crate::policy::{Agent, Decision, Injection, Policy, Reason};
+use crate::secret::{REDACTED, Secret};
+use crate::stats;
+
+/// Time allowed for a client to send its request head.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time allowed for a name to resolve.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed for a TCP connection to one upstream address.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed for a TLS handshake, on either side.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Largest request head accepted.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Most headers accepted in one request.
+const MAX_HEADERS: usize = 128;
+/// Most addresses tried for one host.
+const MAX_ADDRESSES: usize = 8;
+
+type Body = BoxBody<Bytes, hyper::Error>;
+
+/// Headers that belong to one hop and are never forwarded.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "keep-alive",
+    "proxy-connection",
+];
+
+/// The proxy: a policy, a certificate authority, and the trust used for upstream TLS.
+#[derive(Debug)]
+pub struct Proxy {
+    policy: Arc<Policy>,
+    ca: Arc<Authority>,
+    roots: Arc<rustls::RootCertStore>,
+    slots: Arc<Semaphore>,
+}
+
+impl Proxy {
+    /// Builds a proxy that serves at most `max_connections` at once and trusts the
+    /// system's certificate authorities plus `extra_ca` for upstream servers.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an extra CA file cannot be read.
+    pub fn new(
+        policy: Policy,
+        ca: Authority,
+        extra_ca: &[std::path::PathBuf],
+        max_connections: usize,
+    ) -> anyhow::Result<Self> {
+        use rustls_pki_types::pem::PemObject;
+
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        let (added, _) = roots.add_parsable_certificates(native.certs);
+        for path in extra_ca {
+            let certs = CertificateDer::pem_file_iter(path)
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .map_err(|e| anyhow!("cannot read CA certificates from {}: {e}", path.display()))?;
+            if certs.is_empty() {
+                anyhow::bail!("{} holds no certificate", path.display());
+            }
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .with_context(|| format!("invalid CA certificate in {}", path.display()))?;
+            }
+        }
+        if roots.is_empty() {
+            tracing::warn!(
+                "No certificate authorities are trusted; every upstream TLS connection will fail"
+            );
+        }
+        tracing::debug!(
+            system = added,
+            total = roots.len(),
+            "Loaded upstream trust roots"
+        );
+        Ok(Self {
+            policy: Arc::new(policy),
+            ca: Arc::new(ca),
+            roots: Arc::new(roots),
+            slots: Arc::new(Semaphore::new(max_connections)),
+        })
+    }
+
+    /// Serves connections from `listener` until `cancel` is cancelled.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, cancel: CancellationToken) {
+        loop {
+            // Take a slot before accepting, so a flood waits in the kernel's queue
+            // instead of in this process's memory.
+            let slot = tokio::select! {
+                () = cancel.cancelled() => return,
+                slot = self.slots.clone().acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                },
+            };
+            let (stream, peer) = tokio::select! {
+                () = cancel.cancelled() => return,
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Accepting a connection failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
+            let proxy = self.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                proxy.client(stream, peer).await;
+            });
+        }
+    }
+
+    /// One client connection: plain HTTP/1.1 carrying `CONNECT` or absolute-form requests.
+    async fn client(self: Arc<Self>, stream: TcpStream, peer: SocketAddr) {
+        let _ = stream.set_nodelay(true);
+        let service = service_fn(move |req| {
+            let proxy = self.clone();
+            async move { Ok::<_, std::convert::Infallible>(proxy.request(req, peer).await) }
+        });
+        let conn = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_TIMEOUT)
+            .max_buf_size(MAX_HEAD_BYTES)
+            .max_headers(MAX_HEADERS)
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades();
+        if let Err(e) = conn.await {
+            tracing::debug!(peer = %peer, error = %e, "Client connection ended with an error");
+        }
+    }
+
+    async fn request(self: Arc<Self>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+        // Authenticate before anything else: no lookup, no parsing of the target.
+        let Some(agent) = self.authenticate(req.headers()) else {
+            stats::count("requests", 1, &[("decision", "unauthenticated")]);
+            tracing::warn!(peer = %peer, "Rejected a request without a valid agent token");
+            let mut res = text(
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                "simp: an agent name and token are required\n",
+            );
+            res.headers_mut().insert(
+                header::PROXY_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"simp\""),
+            );
+            return res;
+        };
+
+        if req.method() == Method::CONNECT {
+            self.connect(req, agent).await
+        } else if req.uri().scheme_str() == Some("http") {
+            self.plain_http(req, agent).await
+        } else {
+            text(
+                StatusCode::BAD_REQUEST,
+                "simp: this is a proxy; send CONNECT, or a request for an http:// URL\n",
+            )
+        }
+    }
+
+    /// The agent named by `Proxy-Authorization: Basic name:token`, if the token is right.
+    fn authenticate(&self, headers: &HeaderMap) -> Option<Arc<Agent>> {
+        let mut values = headers.get_all(header::PROXY_AUTHORIZATION).iter();
+        let value = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        let encoded = value
+            .as_bytes()
+            .strip_prefix(b"Basic ")
+            .or_else(|| value.as_bytes().strip_prefix(b"basic "))?;
+        let decoded = Secret::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim_ascii())
+                .ok()?,
+        );
+        let split = decoded.expose().iter().position(|b| *b == b':')?;
+        let name = std::str::from_utf8(&decoded.expose()[..split]).ok()?;
+        let token = Secret::new(decoded.expose()[split + 1..].to_vec());
+        self.policy.authenticate(name, &token)
+    }
+
+    /// Resolves the target, judges each address, and connects to the first allowed one.
+    async fn open(
+        &self,
+        agent: &Agent,
+        host: &Host,
+        port: u16,
+    ) -> Result<(TcpStream, IpAddr, Decision), Response<Body>> {
+        let addresses: Vec<IpAddr> = match host {
+            Host::Ip(ip) => vec![*ip],
+            Host::Name(name) => {
+                let lookup = tokio::time::timeout(
+                    RESOLVE_TIMEOUT,
+                    tokio::net::lookup_host((name.as_str(), port)),
+                )
+                .await;
+                match lookup {
+                    Ok(Ok(found)) => {
+                        let mut addresses: Vec<IpAddr> = Vec::new();
+                        for ip in found.map(|a| canonical(a.ip())) {
+                            if !addresses.contains(&ip) && addresses.len() < MAX_ADDRESSES {
+                                addresses.push(ip);
+                            }
+                        }
+                        addresses
+                    }
+                    Ok(Err(_)) | Err(_) => vec![],
+                }
+            }
+        };
+        if addresses.is_empty() {
+            Self::log_refusal(agent, host, None, port, "the name does not resolve");
+            return Err(text(
+                StatusCode::BAD_GATEWAY,
+                format!("simp: {host} does not resolve\n"),
+            ));
+        }
+
+        // The address judged here is the address connected to: the name is never
+        // resolved a second time.
+        let mut denial = None;
+        let mut failure = None;
+        for ip in addresses {
+            let decision = self.policy.decide(agent, host, ip, port);
+            if let Decision::Deny(reason) = decision {
+                denial.get_or_insert((ip, reason));
+                continue;
+            }
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port))).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok((stream, ip, decision));
+                }
+                Ok(Err(e)) => failure = Some(e.to_string()),
+                Err(_) => failure = Some("timed out".into()),
+            }
+        }
+        if let Some(error) = failure {
+            tracing::info!(
+                agent = %agent.name, host = %host, port, error,
+                "Connecting upstream failed"
+            );
+            return Err(text(
+                StatusCode::BAD_GATEWAY,
+                format!("simp: cannot connect to {host}:{port}: {error}\n"),
+            ));
+        }
+        let (ip, reason) = denial.unwrap_or((IpAddr::from([0, 0, 0, 0]), "denied".into()));
+        Self::log_refusal(agent, host, Some(ip), port, &reason);
+        Err(text(
+            StatusCode::FORBIDDEN,
+            format!("simp: {host}:{port} denied: {reason}\n"),
+        ))
+    }
+
+    fn log_refusal(agent: &Agent, host: &Host, ip: Option<IpAddr>, port: u16, reason: &str) {
+        stats::count("requests", 1, &[("decision", "deny")]);
+        tracing::info!(
+            agent = %agent.name,
+            host = %host,
+            address = ip.map(|ip| ip.to_string()),
+            port,
+            decision = "deny",
+            reason,
+            "Refused"
+        );
+    }
+
+    async fn connect(self: Arc<Self>, req: Request<Incoming>, agent: Arc<Agent>) -> Response<Body> {
+        let target = req.uri().authority().map(http::uri::Authority::as_str);
+        let Some((host, port)) = target.and_then(|t| parse_host_port(t).ok()) else {
+            return text(StatusCode::BAD_REQUEST, "simp: CONNECT needs host:port\n");
+        };
+        let (upstream, ip, decision) = match self.open(&agent, &host, port).await {
+            Ok(opened) => opened,
+            Err(response) => return response,
+        };
+
+        let intercept = decision == Decision::Intercept;
+        let reason = match &decision {
+            Decision::Intercept => "secret".to_string(),
+            Decision::Passthrough(Reason::AllAccess) => "all access".to_string(),
+            Decision::Passthrough(Reason::Rule(i)) => format!("rule {}", i + 1),
+            Decision::Deny(_) => unreachable!("open() returns only allowed connections"),
+        };
+        let decision = if intercept {
+            "intercept"
+        } else {
+            "passthrough"
+        };
+        stats::count("requests", 1, &[("decision", decision)]);
+
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let client = match hyper::upgrade::on(req).await {
+                Ok(upgraded) => TokioIo::new(upgraded),
+                Err(e) => {
+                    tracing::debug!(error = %e, "The client went away before the tunnel opened");
+                    return;
+                }
+            };
+            let tunnel = Tunnel {
+                agent,
+                host,
+                port,
+                ip,
+            };
+            tracing::info!(
+                agent = %tunnel.agent.name, host = %tunnel.host, address = %ip, port,
+                decision, reason, "Connected"
+            );
+            if intercept {
+                if let Err(e) = self.intercept(client, upstream, Arc::new(tunnel)).await {
+                    tracing::info!(error = format!("{e:#}"), "Intercepted connection failed");
+                }
+            } else {
+                let mut client = client;
+                let mut upstream = upstream;
+                let copied = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                let (sent, received) = copied.unwrap_or((0, 0));
+                tracing::info!(
+                    agent = %tunnel.agent.name, host = %tunnel.host, address = %ip, port,
+                    decision, sent, received,
+                    seconds = started.elapsed().as_secs_f64(),
+                    "Tunnel closed"
+                );
+            }
+        });
+
+        let mut response = Response::new(empty());
+        *response.status_mut() = StatusCode::OK;
+        response
+    }
+
+    /// A request for an `http://` URL. It is judged like any other destination and
+    /// forwarded as it is: secrets are only ever injected over TLS.
+    async fn plain_http(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        agent: Arc<Agent>,
+    ) -> Response<Body> {
+        let Some(authority) = req.uri().authority() else {
+            return text(StatusCode::BAD_REQUEST, "simp: the URL has no host\n");
+        };
+        let Ok(host) = Host::parse(authority.host()) else {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "simp: the URL has an invalid host\n",
+            );
+        };
+        if authority.as_str().contains('@') {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "simp: credentials in a URL are not accepted\n",
+            );
+        }
+        let port = authority.port_u16().unwrap_or(80);
+        let (upstream, ip, _decision) = match self.open(&agent, &host, port).await {
+            Ok(opened) => opened,
+            Err(response) => return response,
+        };
+        stats::count("requests", 1, &[("decision", "plain")]);
+
+        let started = Instant::now();
+        let (method, path) = (req.method().clone(), req.uri().path().to_string());
+        let handshake = hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await;
+        let Ok((mut sender, conn)) = handshake else {
+            return text(
+                StatusCode::BAD_GATEWAY,
+                "simp: the upstream connection failed\n",
+            );
+        };
+        tokio::spawn(conn);
+
+        let (mut parts, body) = req.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        parts.uri = origin_form(&parts.uri);
+        parts.headers.insert(
+            header::HOST,
+            HeaderValue::from_str(&host.authority(port, 80))
+                .unwrap_or(HeaderValue::from_static("")),
+        );
+        let response = sender.send_request(Request::from_parts(parts, body)).await;
+        let status = response.as_ref().map_or(502, |r| r.status().as_u16());
+        tracing::info!(
+            agent = %agent.name, host = %host, address = %ip, port,
+            decision = "plain", method = %method, path, status,
+            seconds = started.elapsed().as_secs_f64(),
+            "Forwarded"
+        );
+        match response {
+            Ok(mut response) => {
+                strip_hop_by_hop(response.headers_mut());
+                response.map(BodyExt::boxed)
+            }
+            Err(_) => text(
+                StatusCode::BAD_GATEWAY,
+                "simp: the upstream request failed\n",
+            ),
+        }
+    }
+
+    /// Stands between the agent and the upstream server on one tunnel.
+    async fn intercept<C>(
+        &self,
+        client: C,
+        upstream: TcpStream,
+        tunnel: Arc<Tunnel>,
+    ) -> anyhow::Result<()>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        // Read the client's hello first: it says which protocols the client speaks,
+        // and the upstream connection must be opened with the same choice.
+        let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client);
+        let start = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor)
+            .await
+            .map_err(|_| anyhow!("the client's TLS handshake timed out"))?
+            .context("the client did not start a TLS handshake")?;
+        let (offered, client_h2, client_h1) = {
+            let hello = start.client_hello();
+            if let (Some(sni), Host::Name(name)) = (hello.server_name(), &tunnel.host)
+                && !sni.eq_ignore_ascii_case(name)
+            {
+                anyhow::bail!("the TLS server name {sni:?} is not the CONNECT host {name:?}");
+            }
+            let offers: Option<Vec<Vec<u8>>> =
+                hello.alpn().map(|a| a.map(<[u8]>::to_vec).collect());
+            let has = |p: &[u8]| offers.as_ref().is_some_and(|o| o.iter().any(|x| x == p));
+            (offers.is_some(), has(b"h2"), has(b"http/1.1"))
+        };
+        if offered && !client_h2 && !client_h1 {
+            anyhow::bail!("the client offered no HTTP protocol");
+        }
+
+        let mut protocols = Vec::new();
+        if client_h2 {
+            protocols.push(b"h2".to_vec());
+        }
+        if client_h1 || !offered {
+            protocols.push(b"http/1.1".to_vec());
+        }
+
+        let (link, alpn) = match self.upstream_tls(upstream, &tunnel.host, protocols).await {
+            Ok(tls) => {
+                let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+                let link = if h2 {
+                    Link::http2(tls).await
+                } else {
+                    Link::http1(tls).await
+                };
+                match link {
+                    Ok(link) if h2 => (link, Alpn::Http2),
+                    Ok(link) => (link, Alpn::Http1),
+                    Err(e) => (Link::failed(format!("{e:#}")), Alpn::Http1),
+                }
+            }
+            // Finish the handshake with the client anyway, so it gets an error it can
+            // read instead of a dropped connection.
+            Err(e) => (Link::failed(format!("{e:#}")), Alpn::Http1),
+        };
+        if let Link::Failed(error) = &link {
+            tracing::info!(
+                agent = %tunnel.agent.name, host = %tunnel.host, port = tunnel.port, error,
+                "Upstream TLS failed"
+            );
+        }
+
+        let config = self
+            .ca
+            .server_config(&tunnel.host, if offered { alpn } else { Alpn::None })?;
+        let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(config))
+            .await
+            .map_err(|_| anyhow!("the client's TLS handshake timed out"))?
+            .context("the client's TLS handshake failed")?;
+
+        let closed = link.closed();
+        let link = Arc::new(link);
+        let h2 = alpn == Alpn::Http2;
+        let service = service_fn(move |req| {
+            let (link, tunnel) = (link.clone(), tunnel.clone());
+            async move { Ok::<_, std::convert::Infallible>(forward(req, &link, &tunnel, h2).await) }
+        });
+
+        // When the upstream connection ends, end the client's too, as a plain tunnel would.
+        if h2 {
+            let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .max_header_list_size(u32::try_from(MAX_HEAD_BYTES).unwrap_or(u32::MAX))
+                .serve_connection(TokioIo::new(tls), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                result = conn.as_mut() => result?,
+                () = closed.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await?;
+                }
+            }
+        } else {
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .max_buf_size(MAX_HEAD_BYTES)
+                .max_headers(MAX_HEADERS)
+                .serve_connection(TokioIo::new(tls), service)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                result = conn.as_mut() => result?,
+                () = closed.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens verified TLS to the upstream server. Verification cannot be turned off.
+    async fn upstream_tls(
+        &self,
+        stream: TcpStream,
+        host: &Host,
+        protocols: Vec<Vec<u8>>,
+    ) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let mut config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("TLS setup failed: {e}"))?
+                .with_root_certificates(self.roots.clone())
+                .with_no_client_auth();
+        config.alpn_protocols = protocols;
+        let name = match host {
+            Host::Name(name) => ServerName::try_from(name.clone())
+                .map_err(|_| anyhow!("{name} is not a valid TLS server name"))?,
+            Host::Ip(ip) => ServerName::IpAddress((*ip).into()),
+        };
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            TlsConnector::from(Arc::new(config)).connect(name, stream),
+        )
+        .await
+        .map_err(|_| anyhow!("the TLS handshake with {host} timed out"))?
+        .map_err(|e| anyhow!("the TLS handshake with {host} failed: {e}"))
+    }
+}
+
+/// One intercepted `CONNECT`.
+struct Tunnel {
+    agent: Arc<Agent>,
+    host: Host,
+    port: u16,
+    ip: IpAddr,
+}
+
+/// The upstream side of an intercepted tunnel. It belongs to one agent's tunnel and
+/// is never shared.
+enum Link {
+    Http1 {
+        sender: Mutex<hyper::client::conn::http1::SendRequest<Incoming>>,
+        closed: CancellationToken,
+    },
+    Http2 {
+        sender: hyper::client::conn::http2::SendRequest<Incoming>,
+        closed: CancellationToken,
+    },
+    /// The upstream connection could not be made; every request gets this message.
+    Failed(String),
+}
+
+impl Link {
+    fn failed(error: String) -> Self {
+        Self::Failed(error)
+    }
+
+    async fn http1<T>(io: T) -> anyhow::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+        let closed = CancellationToken::new();
+        let done = closed.clone();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+            done.cancel();
+        });
+        Ok(Self::Http1 {
+            sender: Mutex::new(sender),
+            closed,
+        })
+    }
+
+    async fn http2<T>(io: T) -> anyhow::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .handshake(TokioIo::new(io))
+            .await?;
+        let closed = CancellationToken::new();
+        let done = closed.clone();
+        tokio::spawn(async move {
+            let _ = conn.await;
+            done.cancel();
+        });
+        Ok(Self::Http2 { sender, closed })
+    }
+
+    /// Cancelled when the upstream connection has ended.
+    fn closed(&self) -> CancellationToken {
+        match self {
+            Self::Http1 { closed, .. } | Self::Http2 { closed, .. } => closed.clone(),
+            Self::Failed(_) => CancellationToken::new(),
+        }
+    }
+
+    async fn send(&self, req: Request<Incoming>) -> Result<Response<Incoming>, String> {
+        match self {
+            Self::Http1 { sender, .. } => {
+                // HTTP/1.1 carries one exchange at a time.
+                let mut sender = sender.lock().await;
+                sender.ready().await.map_err(|e| e.to_string())?;
+                sender.send_request(req).await.map_err(|e| e.to_string())
+            }
+            Self::Http2 { sender, .. } => {
+                let mut sender = sender.clone();
+                sender.ready().await.map_err(|e| e.to_string())?;
+                sender.send_request(req).await.map_err(|e| e.to_string())
+            }
+            Self::Failed(error) => Err(error.clone()),
+        }
+    }
+}
+
+/// Handles one request inside an intercepted tunnel.
+async fn forward(
+    mut req: Request<Incoming>,
+    link: &Link,
+    tunnel: &Tunnel,
+    h2: bool,
+) -> Response<Body> {
+    let started = Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let agent = &tunnel.agent;
+
+    // The request must be for the host the tunnel was opened to. Otherwise a secret
+    // bound to one site could be delivered to another site at the same address.
+    if !names_tunnel_host(&req, tunnel) {
+        tracing::warn!(
+            agent = %agent.name, host = %tunnel.host, port = tunnel.port,
+            "Refused a request naming a different host from its CONNECT"
+        );
+        stats::count("intercepted", 1, &[("result", "misdirected")]);
+        return text(
+            StatusCode::MISDIRECTED_REQUEST,
+            format!("simp: the request must be for {}\n", tunnel.host),
+        );
+    }
+
+    // TRACE asks the server to send the request back, headers and all, in the body.
+    // That would hand an injected secret to the agent, so it is never forwarded.
+    if method == Method::TRACE {
+        stats::count("intercepted", 1, &[("result", "refused")]);
+        return text(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "simp: TRACE is not allowed on an intercepted connection\n",
+        );
+    }
+
+    let injections = agent.injections(&tunnel.host, tunnel.port, &method, &path);
+    let names: Vec<&str> = injections.iter().map(|i| i.secret.name.as_str()).collect();
+    let secrets = names.join(",");
+
+    // An HTTP/1.1 upgrade (WebSocket) needs both ends handed over after the response.
+    let upgrade = (!h2 && req.headers().contains_key(header::UPGRADE)).then(|| {
+        (
+            req.headers().get(header::UPGRADE).cloned(),
+            hyper::upgrade::on(&mut req),
+        )
+    });
+
+    let (mut parts, body) = req.into_parts();
+    strip_hop_by_hop(&mut parts.headers);
+    if let Some((Some(protocol), _)) = &upgrade {
+        parts.headers.insert(header::UPGRADE, protocol.clone());
+        parts
+            .headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    }
+    if let Err(refusal) = inject(&mut parts.headers, &injections, &agent.name) {
+        return refusal;
+    }
+    if h2 {
+        parts.headers.remove(header::HOST);
+        parts.uri = absolute_form(&parts.uri, tunnel);
+        parts.version = Version::HTTP_2;
+    } else {
+        parts.uri = origin_form(&parts.uri);
+        parts.version = Version::HTTP_11;
+    }
+
+    let result = link.send(Request::from_parts(parts, body)).await;
+    let status = result.as_ref().map_or(502, |r| r.status().as_u16());
+    stats::count(
+        "intercepted",
+        1,
+        &[(
+            "result",
+            if result.is_ok() {
+                "forwarded"
+            } else {
+                "failed"
+            },
+        )],
+    );
+    tracing::info!(
+        agent = %agent.name, host = %tunnel.host, address = %tunnel.ip, port = tunnel.port,
+        decision = "intercept", method = %method, path, status, secrets,
+        error = result.as_ref().err(),
+        seconds = started.elapsed().as_secs_f64(),
+        "Forwarded"
+    );
+
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            return text(
+                StatusCode::BAD_GATEWAY,
+                format!("simp: the request to {} failed: {error}\n", tunnel.host),
+            );
+        }
+    };
+
+    let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let protocol = response.headers().get(header::UPGRADE).cloned();
+    strip_hop_by_hop(response.headers_mut());
+    // A server that echoes request headers must not hand the secret back.
+    for injection in &injections {
+        redact(response.headers_mut(), &injection.secret.value);
+    }
+
+    if switching && let Some((_, client_side)) = upgrade {
+        switch_protocols(&mut response, protocol, client_side);
+    }
+    response.map(BodyExt::boxed)
+}
+
+/// Writes each secret into the request, replacing whatever the agent put there: the
+/// agent cannot choose the credential. If any secret cannot be written, nothing is sent.
+fn inject(
+    headers: &mut HeaderMap,
+    injections: &[Injection<'_>],
+    agent: &str,
+) -> Result<(), Response<Body>> {
+    for injection in injections {
+        headers.remove(&injection.binding.header);
+        match injection.binding.header_value(&injection.secret.value) {
+            Ok(value) => {
+                headers.insert(injection.binding.header.clone(), value);
+            }
+            Err(reason) => {
+                tracing::error!(
+                    agent, secret = %injection.secret.name, reason,
+                    "A secret could not be injected; the request was not sent"
+                );
+                return Err(text(
+                    StatusCode::BAD_GATEWAY,
+                    format!("simp: secret {:?} cannot be used\n", injection.secret.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Completes an HTTP/1.1 upgrade: once both sides have switched, relay bytes between them.
+fn switch_protocols(
+    response: &mut Response<Incoming>,
+    protocol: Option<HeaderValue>,
+    client_side: hyper::upgrade::OnUpgrade,
+) {
+    if let Some(protocol) = protocol {
+        response.headers_mut().insert(header::UPGRADE, protocol);
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    }
+    let upstream_side = hyper::upgrade::on(response);
+    tokio::spawn(async move {
+        if let (Ok(client), Ok(upstream)) = (client_side.await, upstream_side.await) {
+            let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }
+    });
+}
+
+/// Whether the request names the tunnel's host and port, in every place it names one.
+fn names_tunnel_host(req: &Request<Incoming>, tunnel: &Tunnel) -> bool {
+    let same = |text: &str| {
+        let parsed = parse_host_port(text).or_else(|_| Host::parse(text).map(|h| (h, 443)));
+        parsed.is_ok_and(|(host, port)| host == tunnel.host && port == tunnel.port)
+    };
+    let mut named = false;
+    for value in req.headers().get_all(header::HOST) {
+        if !value.to_str().is_ok_and(same) {
+            return false;
+        }
+        named = true;
+    }
+    if let Some(authority) = req.uri().authority() {
+        if !same(authority.as_str()) {
+            return false;
+        }
+        named = true;
+    }
+    if let Some(scheme) = req.uri().scheme_str()
+        && scheme != "https"
+    {
+        return false;
+    }
+    // HTTP/1.1 requires Host and HTTP/2 requires :authority; a request with neither
+    // leaves the upstream server to guess.
+    named
+}
+
+/// Removes the headers that belong to one hop, including any the `Connection` header lists.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let listed: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    // gRPC requires "te: trailers" end to end; it is the one TE value allowed in HTTP/2.
+    let trailers = headers
+        .get(header::TE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+    for name in listed {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
+    if trailers {
+        headers.insert(header::TE, HeaderValue::from_static("trailers"));
+    }
+}
+
+/// Replaces any header value that contains `secret`.
+fn redact(headers: &mut HeaderMap, secret: &Secret) {
+    let needle = secret.expose();
+    if needle.is_empty() {
+        return;
+    }
+    for value in headers.values_mut() {
+        if value.as_bytes().windows(needle.len()).any(|w| w == needle) {
+            *value = HeaderValue::from_static(REDACTED);
+        }
+    }
+}
+
+/// `/path?query`, as an HTTP/1.1 origin server expects.
+fn origin_form(uri: &Uri) -> Uri {
+    uri.path_and_query()
+        .and_then(|pq| Uri::try_from(pq.as_str()).ok())
+        .unwrap_or_else(|| Uri::from_static("/"))
+}
+
+/// `https://host/path?query`, as HTTP/2 expects.
+fn absolute_form(uri: &Uri, tunnel: &Tunnel) -> Uri {
+    let path = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    Uri::builder()
+        .scheme("https")
+        .authority(tunnel.host.authority(tunnel.port, 443))
+        .path_and_query(path)
+        .build()
+        .unwrap_or_else(|_| Uri::from_static("/"))
+}
+
+fn empty() -> Body {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn text(status: StatusCode, message: impl Into<String>) -> Response<Body> {
+    let body = Full::new(Bytes::from(message.into()))
+        .map_err(|never| match never {})
+        .boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}

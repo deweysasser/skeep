@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use rust_program::io::Io;
-use rust_program::{App, EXIT_ERROR, signals};
+use simp::io::Io;
+use simp::{App, EXIT_ERROR, signals};
 use tokio_util::sync::CancellationToken;
 
 fn main() -> ExitCode {

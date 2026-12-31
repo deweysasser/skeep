@@ -2,15 +2,16 @@
 
 use clap::{Parser, Subcommand};
 
-use crate::commands::hello::HelloArgs;
+use crate::commands::check::CheckArgs;
+use crate::commands::serve::ServeArgs;
+use crate::commands::token::TokenArgs;
 use crate::logging::LoggingArgs;
 use crate::stats::StatsArgs;
 
 /// Root of the command line.
 ///
-/// Add commands to [`Command`]. The arguments flattened here are the default command,
-/// run when no command is named; remove them once a program has several commands and
-/// none is the obvious default. A word matching a command name selects that command.
+/// The arguments flattened here are the default command, `serve`, run when no command
+/// is named. A word matching a command name selects that command.
 #[derive(Debug, Parser)]
 #[command(
     version = crate::VERSION,
@@ -29,14 +30,18 @@ pub struct Cli {
     pub command: Option<Command>,
 
     #[command(flatten)]
-    pub default: HelloArgs,
+    pub default: ServeArgs,
 }
 
-/// Commands. Replace `Hello` with your own.
+/// Commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Say hello (example command: replace with your own).
-    Hello(HelloArgs),
+    /// Run the proxy (the default).
+    Serve(ServeArgs),
+    /// Check the configuration file.
+    Check(CheckArgs),
+    /// Make a token for an agent.
+    Token(TokenArgs),
 }
 
 impl Cli {
@@ -44,7 +49,9 @@ impl Cli {
     #[must_use]
     pub fn command(&self) -> &dyn crate::commands::Run {
         match &self.command {
-            Some(Command::Hello(args)) => args,
+            Some(Command::Serve(args)) => args,
+            Some(Command::Check(args)) => args,
+            Some(Command::Token(args)) => args,
             None => &self.default,
         }
     }

@@ -3,12 +3,12 @@
 mod common;
 
 use clap::ValueEnum;
-use rust_program::io::Output;
-use rust_program::logging::{
+use serde_json::{Map, Value, json};
+use simp::io::Output;
+use simp::logging::{
     LogFormat, LogTarget, LoggingArgs, datadog_status, gcp_severity, otel_severity_number,
     otel_severity_text,
 };
-use serde_json::{Map, Value, json};
 use tracing::Level;
 
 fn args(target: LogTarget) -> LoggingArgs {

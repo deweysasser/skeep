@@ -8,7 +8,7 @@ use assert_cmd::assert::OutputAssertExt;
 use predicates::prelude::*;
 
 fn bin() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-program"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_simp"));
     for var in [
         "LOG_LEVEL",
         "LOG_FORMAT",
@@ -43,12 +43,12 @@ fn next(socket: &UdpSocket) -> String {
 fn statsd_flag() {
     let (socket, addr) = statsd_server();
     bin()
-        .args([&format!("--statsd={addr}"), "hello"])
+        .args([&format!("--statsd={addr}"), "token"])
         .assert()
         .success()
-        .stdout("Hello, world!\n");
+        .stdout(predicate::str::contains("token_sha256: "));
     // The prefix defaults to the program name; the program flushes before exiting.
-    assert_eq!(next(&socket), "rust-program.greetings:1|c");
+    assert_eq!(next(&socket), "simp.tokens:1|c");
 }
 
 #[test]
@@ -57,9 +57,10 @@ fn statsd_environment() {
     bin()
         .env("STATSD_ADDR", &addr)
         .env("STATS_PREFIX", "svc")
+        .arg("token")
         .assert()
         .success();
-    assert_eq!(next(&socket), "svc.greetings:1|c");
+    assert_eq!(next(&socket), "svc.tokens:1|c");
 }
 
 #[test]
@@ -93,17 +94,17 @@ fn bare_switches_use_conventional_addresses() {
         .unwrap()
         .port();
     bin()
-        .args(["--statsd", "-d", "--log-format", "json", "hello"])
+        .args(["--statsd", "-d", "--log-format", "json", "token"])
         .env("PROMETHEUS_LISTEN", port.to_string())
         .assert()
         .success()
         .stderr(predicate::str::contains(format!(":{port}\"")));
 
     bin()
-        .args(["--prometheus", "hello"]) // bare: then "hello" is still the command
+        .args(["--prometheus", "token"]) // bare: then "token" is still the command
         .env("STATSD_ADDR", "false")
         .args(["--stats-prefix=x"])
         .assert()
         .success()
-        .stdout("Hello, world!\n");
+        .stdout(predicate::str::contains("token_sha256: "));
 }

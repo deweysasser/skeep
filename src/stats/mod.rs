@@ -3,7 +3,7 @@
 //! Instrument code with the module functions:
 //!
 //! ```
-//! use rust_program::stats;
+//! use simp::stats;
 //! # let queue = "fast";
 //! stats::count("jobs.done", 1, &[("queue", queue)]);
 //! stats::gauge("queue.depth", 7.0, &[]);
