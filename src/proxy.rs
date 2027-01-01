@@ -689,12 +689,14 @@ impl Proxy {
         let closed = link.closed();
         let link = Arc::new(link);
         let h2 = alpn == Alpn::Http2;
+        let watched = tunnel.clone();
         let service = service_fn(move |req| {
             let (link, tunnel) = (link.clone(), tunnel.clone());
             async move { Ok::<_, std::convert::Infallible>(forward(req, &link, &tunnel, h2).await) }
         });
 
         // When the upstream connection ends, end the client's too, as a plain tunnel would.
+        // When the tunnel is no longer allowed, end it at once, whatever it is carrying.
         if h2 {
             let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
@@ -707,6 +709,8 @@ impl Proxy {
                     conn.as_mut().graceful_shutdown();
                     conn.await?;
                 }
+                // Dropping the connection ends the exchanges in flight on it as well.
+                reason = revoked(&watched, None) => close(&watched, reason),
             }
         } else {
             let conn = hyper::server::conn::http1::Builder::new()
@@ -723,6 +727,8 @@ impl Proxy {
                     conn.as_mut().graceful_shutdown();
                     conn.await?;
                 }
+                // Dropping the connection ends the exchanges in flight on it as well.
+                reason = revoked(&watched, None) => close(&watched, reason),
             }
         }
         Ok(())
