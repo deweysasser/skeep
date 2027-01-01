@@ -92,6 +92,10 @@ Things that are easy to get wrong here:
   private one. Do not let a binding alone reach a private address.
 - A grant is the agent's owner's unless an administrator marks it as one that stays (`name!`, `by_admin`). Only
   those survive the owner no longer holding the secret; `prune_grants` removes the rest in every change.
+- Whoever owns a secret decides where it is sent. `put_secret` therefore refuses an owner's change once the
+  secret is on someone else's agent, and refuses a value from anyone but the owner for a user's secret.
+- What the policy says of a rule (`denied by rule N`, `rule N`) is the store's id (`Policy::numbered`), the one
+  `rule rm` takes; in file mode it is the position.
 - A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
   widened to every agent.
 - A `Cidr` matches an address as the destination it stands for (`contains`). Only a deny rule also matches the

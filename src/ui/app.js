@@ -601,6 +601,11 @@ async function secrets() {
     onsubmit: (e) => {
       e.preventDefault();
       const data = new FormData(e.target);
+      // The same request replaces a secret, and a replaced value cannot be got back.
+      if (secrets.some((s) => s.name === data.get('name'))) {
+        $('message').textContent = `There is already a secret named ${data.get('name')}. Edit it, or pick another name.`;
+        return;
+      }
       act(async () => {
         await api('PUT', 'secrets/' + data.get('name'), { value: data.get('value'), bindings: [bindingFrom(e.target)] });
         e.target.reset();

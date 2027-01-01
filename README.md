@@ -125,6 +125,13 @@ administrators named in `[oidc]` are always admitted.
   administrator may instead make one that stays whatever the owner holds (the "Stays" box; `name!` or
   `name:read!` in the API and the CLI), for any secret and any agent. The owner may withdraw such a grant, and
   cannot widen it or put it back.
+- **A secret that is lent.** Once a secret is granted to an agent that is not its owner's, only an administrator
+  may change its value or where it is sent. An administrator does not put a value into a secret that is a user's:
+  make it the system's first.
+- **Rules about one agent.** A user cannot delete an agent that an administrator's rule names. To restrict a
+  person, write the rule for the user or a group: a rule for one agent says nothing of the next agent they make.
+- **Administrators.** Someone taken off `admins`, or out of the administrators' group as of their last sign-in,
+  loses at the next start what only an administrator may set for their own agents.
 - **Limits.** A secret has at most 16 bindings and an agent at most 32 secrets; there is no limit on how many
   agents use one secret. A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules.
 - **Groups cannot be dropped.** A sign-in whose token says nothing of groups is refused when groups decide
@@ -196,6 +203,11 @@ it is no longer allowed; a WebSocket that was opened with a secret is closed by 
   a destination for certain, write the `deny` rule with `cidr`.
 - Anyone who can read the configuration file has the secrets in it. In managed mode, anyone who can read the store
   directory has the master key, and with the API token can grant any secret to an agent of their own.
+- A user's own secret approves the public endpoint it is bound to, whatever "may reach public sites" says for
+  the agent, and a binding may be for `*.example.com`. That setting decides what an agent reaches without a
+  secret; it does not stop a user giving their agent a secret for a public site.
+- A plain `http://` exchange that is under way is not cut short when the policy changes; the next request is
+  judged afresh.
 - One agent can crowd the others: it can keep the name lookups busy, and fill the list of recent activity (500
   events) with its own. It cannot take every connection: an agent has at most half of them.
 - A user sees the owner and the bindings of a secret an administrator granted to their agent.

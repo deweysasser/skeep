@@ -200,6 +200,20 @@ impl Oidc {
                 .is_some_and(|group| who.groups.iter().any(|g| g == group))
     }
 
+    /// Whether someone recorded as an administrator would still be one, going by
+    /// what was recorded at their last sign-in.
+    #[must_use]
+    pub fn still_admin(&self, user: &crate::store::UserView) -> bool {
+        let named = |value: &str| self.settings.admins.iter().any(|a| a == value);
+        (!user.id.contains('@') && named(&user.id))
+            || (user.label != user.id && named(&user.label))
+            || self
+                .settings
+                .admin_group
+                .as_ref()
+                .is_some_and(|group| user.groups.iter().any(|g| g == group))
+    }
+
     /// Starts a sign-in.
     ///
     /// # Errors

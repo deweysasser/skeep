@@ -25,6 +25,11 @@ use crate::secret::{Secret, TokenHash};
 const PLACEHOLDER: &str = "{secret}";
 
 /// Headers a binding may not write: the proxy and the HTTP framing own them.
+/// The most a binding's path, format and header name may be.
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_FORMAT_BYTES: usize = 256;
+const MAX_HEADER_BYTES: usize = 128;
+
 const RESERVED_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -521,6 +526,13 @@ fn load_binding(raw: RawBinding) -> anyhow::Result<Binding> {
     {
         bail!("path {path:?} must start with \"/\"");
     }
+    // Every request and every change compares these; none needs to be long.
+    if raw.path.as_ref().is_some_and(|p| p.len() > MAX_PATH_BYTES)
+        || raw.format.len() > MAX_FORMAT_BYTES
+        || raw.header.len() > MAX_HEADER_BYTES
+    {
+        bail!("the path, the header name or the format is too long");
+    }
     let methods = raw
         .methods
         .map(|methods| parse_methods(&methods))
@@ -528,7 +540,8 @@ fn load_binding(raw: RawBinding) -> anyhow::Result<Binding> {
         .flatten();
     let header = HeaderName::from_bytes(raw.header.as_bytes())
         .map_err(|_| anyhow!("{:?} is not a header name", raw.header))?;
-    if RESERVED_HEADERS.contains(&header.as_str()) || is_override(header.as_str()) {
+    let plain = header.as_str().replace('_', "-");
+    if RESERVED_HEADERS.contains(&plain.as_str()) || is_override(header.as_str()) {
         bail!("header {header:?} cannot carry a secret");
     }
     let Some((prefix, suffix)) = raw.format.split_once(PLACEHOLDER) else {

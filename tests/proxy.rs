@@ -602,7 +602,15 @@ async fn plain_http_is_forwarded_when_allowed_and_carries_no_secret() {
     let allowed = skeep.client("allowed", &skeep.ca_pem()).build().unwrap();
     let response = allowed.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(json(response).await["path"], "/v1/models");
+    let seen = json(response).await;
+    assert_eq!(seen["path"], "/v1/models");
+    // The agent's token is for the proxy. Here it would go on in clear text.
+    for header in ["proxy-authorization", "proxy-connection"] {
+        assert!(
+            seen["headers"].get(header).is_none(),
+            "{header} went upstream"
+        );
+    }
 
     // This agent reaches the host only because a secret is bound to it, and a
     // secret is never sent in clear text: the request is refused, not sent bare.
@@ -1132,6 +1140,19 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         .unwrap();
     assert_eq!(guest["id"], "sub|guest@example.com");
     assert_eq!(guest["admitted"], false);
+    // Every change needs the session's own token, whatever the method.
+    for forged in [None, Some("wrong")] {
+        let put = with(http.put(format!("{base}/api/v1/users/sub%7Cguest%40example.com")))
+            .body(r#"{"admitted":true}"#);
+        let delete = with(http.delete(format!("{base}/api/v1/agents/bot")));
+        for request in [put, delete] {
+            let request = match forged {
+                Some(token) => request.header("x-csrf-token", token),
+                None => request,
+            };
+            assert_eq!(request.send().await.unwrap().status(), 403);
+        }
+    }
     let admit = with(http.put(format!("{base}/api/v1/users/sub%7Cguest%40example.com")))
         .header("x-csrf-token", &csrf)
         .body(r#"{"admitted":true}"#)

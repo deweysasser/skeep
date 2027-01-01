@@ -503,9 +503,17 @@ impl Manage {
             {
                 return anyhow::Ok(None);
             }
+            let before = store.user(&id)?;
             let (user, policy) = store.sign_in(&id, &label, admin, &groups)?;
-            // Their groups may have changed what their agents hold.
-            manage.shared.set_policy(policy);
+            // Their groups may have changed what their agents hold. When nothing
+            // about them changed, the policy is as it was: replacing it would close
+            // every agent's WebSocket that carries a secret, at anyone's sign-in.
+            let same = before.is_some_and(|b| {
+                b.admin == user.admin && b.admitted == user.admitted && b.groups == user.groups
+            });
+            if !same {
+                manage.shared.set_policy(policy);
+            }
             // A session from when they were an administrator does not outlast a
             // sign-in that finds they are not.
             if !admin {

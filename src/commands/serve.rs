@@ -48,7 +48,7 @@ impl ServeArgs {
         let address = listener.local_addr()?;
 
         let manage = match store {
-            Some((store, listen, oidc)) => {
+            Some((mut store, listen, oidc)) => {
                 let listener = TcpListener::bind(listen)
                     .await
                     .with_context(|| format!("cannot listen on {listen}"))?;
@@ -62,6 +62,11 @@ impl ServeArgs {
                 let oidc = oidc.map(crate::oidc::Oidc::new).transpose()?;
                 if let Some(oidc) = &oidc {
                     store.pin_issuer(&oidc.settings().issuer)?;
+                    // Someone taken off the administrators' list keeps nothing only
+                    // an administrator may set, whether or not they sign in again.
+                    if let Some(policy) = store.demote_unless(&|u| oidc.still_admin(u))? {
+                        proxy.shared().set_policy(policy);
+                    }
                     tracing::info!(issuer = %oidc.settings().issuer, "People sign in with OIDC");
                 }
                 let manage = Arc::new(Manage::new(

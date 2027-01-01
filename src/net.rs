@@ -197,7 +197,11 @@ impl Cidr {
         // silently match nothing, so it is refused.
         match canonical(base) {
             unwrapped if unwrapped == base => Ok(Self { base, prefix }),
-            unwrapped if prefix >= 96 => Ok(Self {
+            // All of IPv4 is not what `64:ff9b::/96` or `::ffff:0:0/96` looks like.
+            _ if prefix == 96 => Err(format!(
+                "{s:?} stands for every IPv4 address; write 0.0.0.0/0 if that is meant"
+            )),
+            unwrapped if prefix > 96 => Ok(Self {
                 base: unwrapped,
                 prefix: prefix - 96,
             }),
@@ -285,8 +289,10 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
 
 /// Metadata services that are not at a link-local address (Alibaba, and the IPv6
 /// ones of AWS and Google).
-const METADATA: [IpAddr; 3] = [
+const METADATA: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    // Azure's, which sits among public addresses.
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
     IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
 ];
@@ -316,7 +322,11 @@ pub fn is_local(ip: IpAddr) -> bool {
 /// address are judged by that address.
 #[must_use]
 pub fn is_public(ip: IpAddr) -> bool {
-    match canonical(ip) {
+    let ip = canonical(ip);
+    if METADATA.contains(&ip) {
+        return false;
+    }
+    match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => is_public_v6(v6),
     }
@@ -486,6 +496,8 @@ mod tests {
             "10.0.0.0/",
             "10.0.0.0/+8",
             "::ffff:0.0.0.0/64",
+            "::ffff:0:0/96",
+            "64:ff9b::/96",
             "a/8",
             "",
         ] {
@@ -530,6 +542,8 @@ mod tests {
             "3fff::1",
             "100::1",
             "4000::1",
+            "168.63.129.16",
+            "100.100.100.200",
         ] {
             assert!(!is_public(ip(private)), "{private} must not be public");
         }

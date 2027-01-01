@@ -19,6 +19,8 @@ use crate::secret::{Secret, TokenHash};
 pub struct Policy {
     agents: HashMap<String, Arc<Agent>>,
     rules: Vec<Rule>,
+    /// What each rule is called where it is kept; without it, its place in the list.
+    numbers: Vec<i64>,
 }
 
 /// An agent and what it has been granted.
@@ -112,7 +114,7 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
     /// Index of the allow rule.
-    Rule(usize),
+    Rule(i64),
     AllAccess,
 }
 
@@ -139,7 +141,26 @@ impl Policy {
                 return Err(format!("agent {name:?} is defined twice"));
             }
         }
-        Ok(Self { agents: map, rules })
+        Ok(Self {
+            agents: map,
+            rules,
+            numbers: Vec::new(),
+        })
+    }
+
+    /// The same policy, with its rules called by these numbers in what it says of
+    /// them: the ids a store lists and deletes them by.
+    #[must_use]
+    pub fn numbered(mut self, numbers: Vec<i64>) -> Self {
+        self.numbers = numbers;
+        self
+    }
+
+    fn number(&self, index: usize) -> i64 {
+        self.numbers
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| i64::try_from(index + 1).unwrap_or(i64::MAX))
     }
 
     /// The agent that `name` and `token` identify, if both are right.
@@ -187,7 +208,7 @@ impl Policy {
             .iter()
             .position(|r| r.action == Action::Deny && applies(r))
         {
-            return Decision::Deny(format!("denied by rule {}", i + 1));
+            return Decision::Deny(format!("denied by rule {}", self.number(i)));
         }
         // An allow rule for a name is how a private service is opened, so it holds
         // wherever the name resolves, but for this machine and the link it is on:
@@ -210,7 +231,7 @@ impl Policy {
             None => {}
         }
         if let Some(i) = allowed {
-            return Decision::Passthrough(Reason::Rule(i));
+            return Decision::Passthrough(Reason::Rule(self.number(i)));
         }
         if agent.all_access {
             return if is_public(addr) {
@@ -367,19 +388,25 @@ impl Binding {
 
     /// Whether some request could match both bindings and get the same header from each.
     fn conflicts_with(&self, other: &Self) -> bool {
-        let paths_overlap = match (&self.path_prefix, &other.path_prefix) {
-            (Some(a), Some(b)) => path_is_under(a, b) || path_is_under(b, a),
-            _ => true,
+        // The cheap tests first: this runs for every pair of an agent's bindings.
+        // `_` and `-` in a header name are one header to many servers, and to
+        // `inject`, which removes the one when it writes the other.
+        let same_header = || {
+            let plain = |h: &HeaderName| h.as_str().replace('_', "-");
+            self.header == other.header || plain(&self.header) == plain(&other.header)
         };
+        if self.port != other.port || !same_header() || !self.host.overlaps(&other.host) {
+            return false;
+        }
         let methods_overlap = match (&self.methods, &other.methods) {
             (Some(a), Some(b)) => a.iter().any(|m| b.contains(m)),
             _ => true,
         };
-        self.header == other.header
-            && self.port == other.port
-            && self.host.overlaps(&other.host)
-            && paths_overlap
-            && methods_overlap
+        methods_overlap
+            && match (&self.path_prefix, &other.path_prefix) {
+                (Some(a), Some(b)) => path_is_under(a, b) || path_is_under(b, a),
+                _ => true,
+            }
     }
 
     /// The header value carrying `secret`, marked sensitive so it is kept out of
@@ -736,7 +763,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             policy.decide(&a, &host("box"), ip("10.1.1.1"), 22),
-            Decision::Passthrough(Reason::Rule(0))
+            Decision::Passthrough(Reason::Rule(1))
         );
         assert!(matches!(
             policy.decide(&a, &host("box"), ip("10.1.1.1"), 23),
@@ -746,7 +773,7 @@ mod tests {
         for addr in ["93.184.216.34", "192.168.1.5"] {
             assert_eq!(
                 policy.decide(&a, &host("nas.lan"), ip(addr), 445),
-                Decision::Passthrough(Reason::Rule(1))
+                Decision::Passthrough(Reason::Rule(2))
             );
         }
         assert!(matches!(
@@ -778,7 +805,7 @@ mod tests {
             Policy::new(vec![], vec![rule(Action::Allow, "127.0.0.0/8", None)]).unwrap();
         assert_eq!(
             by_address.decide(&a, &host("nas.lan"), ip("127.0.0.1"), 445),
-            Decision::Passthrough(Reason::Rule(0))
+            Decision::Passthrough(Reason::Rule(1))
         );
     }
 

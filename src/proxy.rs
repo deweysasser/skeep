@@ -783,7 +783,7 @@ impl Proxy {
         let reason = match &decision {
             Decision::Intercept => "secret".to_string(),
             Decision::Passthrough(Reason::AllAccess) => "all access".to_string(),
-            Decision::Passthrough(Reason::Rule(i)) => format!("rule {}", i + 1),
+            Decision::Passthrough(Reason::Rule(number)) => format!("rule {number}"),
             Decision::Deny(_) => unreachable!("open() returns only allowed connections"),
         };
         let decision = if intercept {
