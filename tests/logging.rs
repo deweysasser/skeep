@@ -4,8 +4,8 @@ mod common;
 
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
-use simp::io::Output;
-use simp::logging::{
+use skeep::io::Output;
+use skeep::logging::{
     LogFormat, LogTarget, LoggingArgs, datadog_status, gcp_severity, otel_severity_number,
     otel_severity_text,
 };

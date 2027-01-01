@@ -220,7 +220,7 @@ fn generate_ca() -> anyhow::Result<(String, Zeroizing<String>)> {
     let key = KeyPair::generate().context("cannot generate a key")?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, "SIMP proxy CA");
+    dn.push(DnType::CommonName, "skeep proxy CA");
     params.distinguished_name = dn;
     // It signs leaves only: it cannot be used to create further authorities.
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -287,7 +287,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("simp-ca-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skeep-ca-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

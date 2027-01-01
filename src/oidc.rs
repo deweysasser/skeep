@@ -656,9 +656,9 @@ mod tests {
 
     fn claims() -> Value {
         json!({
-            "iss": ISSUER, "aud": "simp", "sub": "u-1", "exp": NOW + 300,
+            "iss": ISSUER, "aud": "skeep", "sub": "u-1", "exp": NOW + 300,
             "nonce": "n-1", "email": "a@example.com", "email_verified": true,
-            "groups": ["staff", "simp-admins"],
+            "groups": ["staff", "skeep-admins"],
         })
     }
 
@@ -667,7 +667,7 @@ mod tests {
     }
 
     fn check(token: &str, keys: &[Jwk]) -> Result<Identity, Refusal> {
-        verify(token, keys, ISSUER, "simp", "n-1", NOW)
+        verify(token, keys, ISSUER, "skeep", "n-1", NOW)
     }
 
     #[test]
@@ -676,7 +676,7 @@ mod tests {
         let who = check(&signer.token(&claims()), &keys(&signer)).unwrap();
         assert_eq!(who.subject, "u-1");
         assert_eq!(who.email.as_deref(), Some("a@example.com"));
-        assert_eq!(who.groups, ["staff", "simp-admins"]);
+        assert_eq!(who.groups, ["staff", "skeep-admins"]);
         assert_eq!(who.label(), "a@example.com");
     }
 
@@ -698,7 +698,7 @@ mod tests {
         let cases: &[(&str, Value, &str)] = &[
             ("iss", json!("https://evil.example.com"), "different issuer"),
             ("aud", json!("other"), "different client"),
-            ("aud", json!(["simp", "other"]), "different client"),
+            ("aud", json!(["skeep", "other"]), "different client"),
             ("aud", Value::Null, "different client"),
             ("exp", json!(NOW - 61), "expired"),
             ("exp", Value::Null, "expired"),
@@ -717,8 +717,8 @@ mod tests {
         }
         // Several audiences are accepted when the token says it was issued to us.
         let mut c = claims();
-        c["aud"] = json!(["simp", "other"]);
-        c["azp"] = json!("simp");
+        c["aud"] = json!(["skeep", "other"]);
+        c["azp"] = json!("skeep");
         check(&signer.token(&c), &keys(&signer)).unwrap();
     }
 
@@ -774,9 +774,9 @@ mod tests {
         let oidc = |admins: &[&str], group: Option<&str>| {
             Oidc::new(Settings {
                 issuer: ISSUER.into(),
-                client_id: "simp".into(),
+                client_id: "skeep".into(),
                 client_secret: None,
-                public_url: "https://simp.example.com".into(),
+                public_url: "https://skeep.example.com".into(),
                 admins: admins.iter().map(|a| (*a).to_string()).collect(),
                 admin_group: group.map(str::to_string),
             })
@@ -791,7 +791,7 @@ mod tests {
         assert!(oidc(&["a@example.com"], None).is_admin(&who(Some("a@example.com"))));
         assert!(!oidc(&["a@example.com"], None).is_admin(&who(None)));
         assert!(oidc(&[], Some("staff")).is_admin(&who(None)));
-        assert!(!oidc(&[], Some("simp-admins")).is_admin(&who(None)));
+        assert!(!oidc(&[], Some("skeep-admins")).is_admin(&who(None)));
         assert!(!oidc(&[], None).is_admin(&who(Some("a@example.com"))));
     }
 

@@ -319,11 +319,11 @@ impl Proxy {
             tracing::warn!(peer = %peer, "Rejected a request without a valid agent token");
             let mut res = text(
                 StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-                "simp: an agent name and token are required\n",
+                "skeep: an agent name and token are required\n",
             );
             res.headers_mut().insert(
                 header::PROXY_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"simp\""),
+                HeaderValue::from_static("Basic realm=\"skeep\""),
             );
             // A caller that has not proved who it is does not get to keep the
             // connection, and with it one of the proxy's connection slots.
@@ -339,7 +339,7 @@ impl Proxy {
         } else {
             text(
                 StatusCode::BAD_REQUEST,
-                "simp: this is a proxy; send CONNECT, or a request for an http:// URL\n",
+                "skeep: this is a proxy; send CONNECT, or a request for an http:// URL\n",
             )
         }
     }
@@ -381,7 +381,7 @@ impl Proxy {
             self.log_refusal(agent, host, None, port, reason);
             return Err(text(
                 StatusCode::FORBIDDEN,
-                format!("simp: {host}:{port} denied: {reason}\n"),
+                format!("skeep: {host}:{port} denied: {reason}\n"),
             ));
         }
         let addresses: Vec<IpAddr> = match host {
@@ -410,7 +410,7 @@ impl Proxy {
             self.log_refusal(agent, host, None, port, "the name does not resolve");
             return Err(text(
                 StatusCode::BAD_GATEWAY,
-                format!("simp: {host} does not resolve\n"),
+                format!("skeep: {host} does not resolve\n"),
             ));
         }
 
@@ -440,14 +440,14 @@ impl Proxy {
             );
             return Err(text(
                 StatusCode::BAD_GATEWAY,
-                format!("simp: cannot connect to {host}:{port}: {error}\n"),
+                format!("skeep: cannot connect to {host}:{port}: {error}\n"),
             ));
         }
         let (ip, reason) = denial.unwrap_or((IpAddr::from([0, 0, 0, 0]), "denied".into()));
         self.log_refusal(agent, host, Some(ip), port, &reason);
         Err(text(
             StatusCode::FORBIDDEN,
-            format!("simp: {host}:{port} denied: {reason}\n"),
+            format!("skeep: {host}:{port} denied: {reason}\n"),
         ))
     }
 
@@ -474,7 +474,7 @@ impl Proxy {
     ) -> Response<Body> {
         let target = req.uri().authority().map(http::uri::Authority::as_str);
         let Some((host, port)) = target.and_then(|t| parse_host_port(t).ok()) else {
-            return text(StatusCode::BAD_REQUEST, "simp: CONNECT needs host:port\n");
+            return text(StatusCode::BAD_REQUEST, "skeep: CONNECT needs host:port\n");
         };
         let (upstream, ip, decision) = match self.open(&agent, &host, port).await {
             Ok(opened) => opened,
@@ -566,18 +566,18 @@ impl Proxy {
         agent: Arc<Agent>,
     ) -> Response<Body> {
         let Some(authority) = req.uri().authority() else {
-            return text(StatusCode::BAD_REQUEST, "simp: the URL has no host\n");
+            return text(StatusCode::BAD_REQUEST, "skeep: the URL has no host\n");
         };
         let Ok(host) = Host::parse(authority.host()) else {
             return text(
                 StatusCode::BAD_REQUEST,
-                "simp: the URL has an invalid host\n",
+                "skeep: the URL has an invalid host\n",
             );
         };
         if authority.as_str().contains('@') {
             return text(
                 StatusCode::BAD_REQUEST,
-                "simp: credentials in a URL are not accepted\n",
+                "skeep: credentials in a URL are not accepted\n",
             );
         }
         let port = authority.port_u16().unwrap_or(80);
@@ -593,7 +593,7 @@ impl Proxy {
             self.log_refusal(&agent, &host, Some(ip), port, reason);
             return text(
                 StatusCode::FORBIDDEN,
-                format!("simp: {host}:{port} denied: {reason}\n"),
+                format!("skeep: {host}:{port} denied: {reason}\n"),
             );
         }
         stats::count("requests", 1, &[("decision", "plain")]);
@@ -604,7 +604,7 @@ impl Proxy {
         let Ok((mut sender, conn)) = handshake else {
             return text(
                 StatusCode::BAD_GATEWAY,
-                "simp: the upstream connection failed\n",
+                "skeep: the upstream connection failed\n",
             );
         };
         tokio::spawn(conn);
@@ -614,7 +614,7 @@ impl Proxy {
         parts.uri = origin_form(&parts.uri);
         match HeaderValue::from_str(&host.authority(port, 80)) {
             Ok(host) => parts.headers.insert(header::HOST, host),
-            Err(_) => return text(StatusCode::BAD_GATEWAY, "simp: the host cannot be sent\n"),
+            Err(_) => return text(StatusCode::BAD_GATEWAY, "skeep: the host cannot be sent\n"),
         };
         let response = sender.send_request(Request::from_parts(parts, body)).await;
         let status = response.as_ref().map_or(502, |r| r.status().as_u16());
@@ -631,7 +631,7 @@ impl Proxy {
             }
             Err(_) => text(
                 StatusCode::BAD_GATEWAY,
-                "simp: the upstream request failed\n",
+                "skeep: the upstream request failed\n",
             ),
         }
     }
@@ -947,7 +947,7 @@ fn still_allowed(tunnel: &Tunnel) -> Result<Arc<Agent>, Response<Body>> {
     );
     Err(text(
         StatusCode::FORBIDDEN,
-        format!("simp: {}:{} denied: {reason}\n", tunnel.host, tunnel.port),
+        format!("skeep: {}:{} denied: {reason}\n", tunnel.host, tunnel.port),
     ))
 }
 
@@ -980,7 +980,7 @@ async fn forward(
         stats::count("intercepted", 1, &[("result", "misdirected")]);
         return text(
             StatusCode::MISDIRECTED_REQUEST,
-            format!("simp: the request must be for {}\n", tunnel.host),
+            format!("skeep: the request must be for {}\n", tunnel.host),
         );
     }
 
@@ -995,7 +995,7 @@ async fn forward(
         stats::count("intercepted", 1, &[("result", "refused")]);
         return text(
             StatusCode::METHOD_NOT_ALLOWED,
-            format!("simp: {method} is not allowed on an intercepted connection\n"),
+            format!("skeep: {method} is not allowed on an intercepted connection\n"),
         );
     }
 
@@ -1029,7 +1029,7 @@ async fn forward(
         parts.headers.remove(header::HOST);
         parts.uri = match absolute_form(&parts.uri, tunnel) {
             Some(uri) => uri,
-            None => return text(StatusCode::BAD_GATEWAY, "simp: the URL cannot be sent\n"),
+            None => return text(StatusCode::BAD_GATEWAY, "skeep: the URL cannot be sent\n"),
         };
         parts.version = Version::HTTP_2;
     } else {
@@ -1039,7 +1039,7 @@ async fn forward(
         // setting it here means nothing done to the headers since can change it.
         match HeaderValue::from_str(&tunnel.host.authority(tunnel.port, 443)) {
             Ok(host) => parts.headers.insert(header::HOST, host),
-            Err(_) => return text(StatusCode::BAD_GATEWAY, "simp: the host cannot be sent\n"),
+            Err(_) => return text(StatusCode::BAD_GATEWAY, "skeep: the host cannot be sent\n"),
         };
     }
 
@@ -1055,7 +1055,7 @@ async fn forward(
         Err(error) => {
             return text(
                 StatusCode::BAD_GATEWAY,
-                format!("simp: the request to {} failed: {error}\n", tunnel.host),
+                format!("skeep: the request to {} failed: {error}\n", tunnel.host),
             );
         }
     };
@@ -1095,7 +1095,7 @@ fn inject(
                 );
                 return Err(text(
                     StatusCode::BAD_GATEWAY,
-                    format!("simp: secret {:?} cannot be used\n", injection.secret.name),
+                    format!("skeep: secret {:?} cannot be used\n", injection.secret.name),
                 ));
             }
         }

@@ -44,8 +44,8 @@ const MAX_LIST: u32 = 1000;
 /// How long a sign-in lasts. Sessions are kept in memory: a restart ends them all.
 const SESSION_TTL: Duration = Duration::from_hours(12);
 const MAX_SESSIONS: usize = 256;
-const SESSION_COOKIE: &str = "simp_session";
-const LOGIN_COOKIE: &str = "simp_login";
+const SESSION_COOKIE: &str = "skeep_session";
+const LOGIN_COOKIE: &str = "skeep_login";
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");

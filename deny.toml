@@ -37,4 +37,4 @@ unknown-git = "deny"
 # This program is AGPL-3.0. Its dependencies must still come from the list above.
 [[licenses.exceptions]]
 allow = ["AGPL-3.0-only"]
-crate = "simp"
+crate = "skeep"

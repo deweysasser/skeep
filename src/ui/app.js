@@ -3,12 +3,12 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-let token = sessionStorage.getItem('simp-token');
-// `simp ui` prints a link that carries the token after the '#'. Take it from there and
+let token = sessionStorage.getItem('skeep-token');
+// `skeep ui` prints a link that carries the token after the '#'. Take it from there and
 // clear the address, so that it is not left in the address bar or the history.
 if (location.hash.startsWith('#token=')) {
   token = location.hash.slice('#token='.length);
-  sessionStorage.setItem('simp-token', token);
+  sessionStorage.setItem('skeep-token', token);
   history.replaceState(null, '', location.pathname);
 }
 // Set when a person signed in with OIDC: the browser holds a session cookie this
@@ -54,7 +54,7 @@ async function api(method, path, body) {
 
 // Drops what this page knows and shows the sign-in page.
 async function forget(why) {
-  sessionStorage.removeItem('simp-token');
+  sessionStorage.removeItem('skeep-token');
   token = null;
   session = null;
   clearInterval(timer);
@@ -103,7 +103,7 @@ async function start() {
   $('who').textContent = session ? session.actor.replace(/^user:/, '') : '';
   $('status').replaceChildren(
     'proxy ', el('code', {}, status.proxy), ' · ',
-    el('a', { href: status.ca, download: 'simp-ca.pem' }, 'CA certificate'),
+    el('a', { href: status.ca, download: 'skeep-ca.pem' }, 'CA certificate'),
     ' · ', status.version);
   show(tab);
 }
@@ -162,10 +162,10 @@ function showCredentials(c) {
   $('once').replaceChildren(
     el('strong', {}, `Token for ${c.name}. It is shown this once and not stored.`),
     el('pre', {}, c.token),
-    'Try it (after saving the CA certificate as simp-ca.pem):',
-    el('pre', {}, `curl --proxy '${url}' --cacert simp-ca.pem https://example.com/`),
+    'Try it (after saving the CA certificate as skeep-ca.pem):',
+    el('pre', {}, `curl --proxy '${url}' --cacert skeep-ca.pem https://example.com/`),
     'Or for a program:',
-    el('pre', {}, `HTTPS_PROXY='${url}' SSL_CERT_FILE=simp-ca.pem <program>`),
+    el('pre', {}, `HTTPS_PROXY='${url}' SSL_CERT_FILE=skeep-ca.pem <program>`),
     el('button', { onclick: () => { $('once').hidden = true; $('once').replaceChildren(); } }, 'Done'));
 }
 
@@ -643,7 +643,7 @@ $('login-form').addEventListener('submit', (e) => {
   e.preventDefault();
   token = $('login-token').value.trim();
   $('login-token').value = '';
-  sessionStorage.setItem('simp-token', token);
+  sessionStorage.setItem('skeep-token', token);
   start();
 });
 $('signout').addEventListener('click', () => signOut());

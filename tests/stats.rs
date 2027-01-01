@@ -8,7 +8,7 @@ use assert_cmd::assert::OutputAssertExt;
 use predicates::prelude::*;
 
 fn bin() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_simp"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeep"));
     for var in [
         "LOG_LEVEL",
         "LOG_FORMAT",
@@ -48,7 +48,7 @@ fn statsd_flag() {
         .success()
         .stdout(predicate::str::contains("token_sha256: "));
     // The prefix defaults to the program name; the program flushes before exiting.
-    assert_eq!(next(&socket), "simp.tokens:1|c");
+    assert_eq!(next(&socket), "skeep.tokens:1|c");
 }
 
 #[test]

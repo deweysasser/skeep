@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS audit (
 ";
 
 /// File names inside the store directory.
-const DATABASE: &str = "simp.db";
+const DATABASE: &str = "skeep.db";
 const MASTER_KEY: &str = "master.key";
 /// The first API token, written once when the store is created.
 pub const ADMIN_TOKEN: &str = "admin-token";
@@ -722,7 +722,7 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
 
 /// The associated data that ties a sealed value to its record.
 fn aad(name: &str) -> Aad<Vec<u8>> {
-    Aad::from([b"simp secret\0", name.as_bytes()].concat())
+    Aad::from([b"skeep secret\0", name.as_bytes()].concat())
 }
 
 fn seal(key: &LessSafeKey, name: &str, value: &Secret) -> Result<(Vec<u8>, Vec<u8>), Error> {
@@ -760,7 +760,7 @@ fn load_or_create_key(path: &Path) -> anyhow::Result<LessSafeKey> {
     if master.len() != 32 {
         bail!("{} is not a master key (32 bytes)", path.display());
     }
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"simp").extract(&master);
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"skeep").extract(&master);
     let info: &[&[u8]] = &[b"secret sealing v1"];
     let okm = prk
         .expand(info, &AES_256_GCM)
@@ -835,7 +835,7 @@ mod tests {
     use crate::config::RawAction;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("simp-store-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skeep-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -1094,7 +1094,7 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let token = Secret::new(std::fs::read(store.admin_token_path()).unwrap());
         assert_eq!(store.api_token(&token).as_deref(), Some("admin"));
-        assert_eq!(store.api_token(&secret("simp_wrong")), None);
+        assert_eq!(store.api_token(&secret("skeep_wrong")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

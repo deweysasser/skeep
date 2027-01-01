@@ -1,6 +1,6 @@
 //! End-to-end tests of the proxy: a real client, the whole program, a real TLS upstream.
 //!
-//! Each test starts its own upstream server and its own `simp serve` (in-process, with
+//! Each test starts its own upstream server and its own `skeep serve` (in-process, with
 //! captured logs), then talks through it with reqwest or a raw socket.
 
 use std::convert::Infallible;
@@ -16,9 +16,9 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use simp::App;
-use simp::io::{Captured, Io};
-use simp::secret::{Secret, TokenHash};
+use skeep::App;
+use skeep::io::{Captured, Io};
+use skeep::secret::{Secret, TokenHash};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -28,7 +28,7 @@ type Case<'a> = (&'a str, Option<(&'a str, &'a str)>, &'a str, &'a str);
 
 /// The secret the proxy injects. It must never reach the agent or a log.
 const CANARY: &str = "CANARY-sk-live-4f9a1c7e";
-const TOKEN: &str = "simp_test-token-for-agents";
+const TOKEN: &str = "skeep_test-token-for-agents";
 
 /// An HTTPS (or plain HTTP) server that reports what it received.
 struct Upstream {
@@ -146,8 +146,8 @@ fn echo(req: &Request<Incoming>, hits: &AtomicUsize) -> Response<Full<Bytes>> {
     response
 }
 
-/// A running `simp serve`.
-struct Simp {
+/// A running `skeep serve`.
+struct Skeep {
     addr: SocketAddr,
     dir: PathBuf,
     stderr: Captured,
@@ -155,13 +155,13 @@ struct Simp {
     thread: Option<std::thread::JoinHandle<u8>>,
 }
 
-impl Simp {
+impl Skeep {
     /// Starts the proxy with `config` appended to a listener on a free port.
     fn start(name: &str, config: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("simp-test-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skeep-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("simp.toml");
+        let path = dir.join("skeep.toml");
         std::fs::write(
             &path,
             format!("[proxy]\nlisten = \"127.0.0.1:0\"\n{config}"),
@@ -170,7 +170,7 @@ impl Simp {
 
         let (io, _stdout, stderr) = Io::captured();
         let args = [
-            "simp",
+            "skeep",
             "serve",
             "--config",
             path.to_str().unwrap(),
@@ -202,7 +202,7 @@ impl Simp {
             }
             assert!(
                 Instant::now() < deadline && !thread.is_finished(),
-                "simp did not start: {}",
+                "skeep did not start: {}",
                 stderr.contents()
             );
             std::thread::sleep(Duration::from_millis(10));
@@ -271,7 +271,7 @@ impl Simp {
     }
 }
 
-impl Drop for Simp {
+impl Drop for Skeep {
     fn drop(&mut self) {
         self.cancel.cancel();
         if let Some(thread) = self.thread.take() {
@@ -289,7 +289,7 @@ fn token_hash() -> String {
 /// upstream's CA trusted.
 fn config(upstream: &Upstream, dir_name: &str) -> String {
     let ca = std::env::temp_dir().join(format!(
-        "simp-test-{dir_name}-upstream-ca-{}.pem",
+        "skeep-test-{dir_name}-upstream-ca-{}.pem",
         std::process::id()
     ));
     std::fs::write(&ca, &upstream.ca_pem).unwrap();
@@ -345,11 +345,11 @@ async fn json(response: reqwest::Response) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn injects_the_secret_and_the_agent_never_sees_it() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("inject", &config(&upstream, "inject"));
+    let skeep = Skeep::start("inject", &config(&upstream, "inject"));
     let url = format!("https://localhost:{}/v1/models?limit=2", upstream.port());
 
     for http1 in [true, false] {
-        let mut builder = simp.client("granted", &simp.ca_pem());
+        let mut builder = skeep.client("granted", &skeep.ca_pem());
         if http1 {
             builder = builder.http1_only();
         }
@@ -381,7 +381,7 @@ async fn injects_the_secret_and_the_agent_never_sees_it() {
         );
     }
 
-    let logs = simp.logs();
+    let logs = skeep.logs();
     assert!(logs.contains(r#""secrets":"api-key""#), "{logs}");
     assert!(!logs.contains(CANARY), "the secret is in the logs: {logs}");
     assert!(
@@ -393,8 +393,8 @@ async fn injects_the_secret_and_the_agent_never_sees_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_path_outside_the_binding_gets_no_secret() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("path", &config(&upstream, "path"));
-    let client = simp.client("granted", &simp.ca_pem()).build().unwrap();
+    let skeep = Skeep::start("path", &config(&upstream, "path"));
+    let client = skeep.client("granted", &skeep.ca_pem()).build().unwrap();
     for path in ["/other", "/v10", "/v1/../other", "/v1/%2e%2e/other"] {
         let url = format!("https://localhost:{}{path}", upstream.port());
         let seen = json(client.get(&url).send().await.unwrap()).await;
@@ -405,10 +405,10 @@ async fn a_path_outside_the_binding_gets_no_secret() {
 #[tokio::test(flavor = "multi_thread")]
 async fn trace_is_refused_so_the_secret_cannot_be_echoed_back() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("trace", &config(&upstream, "trace"));
+    let skeep = Skeep::start("trace", &config(&upstream, "trace"));
     let url = format!("https://localhost:{}/v1/models", upstream.port());
     for http1 in [true, false] {
-        let mut builder = simp.client("granted", &simp.ca_pem());
+        let mut builder = skeep.client("granted", &skeep.ca_pem());
         if http1 {
             builder = builder.http1_only();
         }
@@ -428,9 +428,9 @@ async fn trace_is_refused_so_the_secret_cannot_be_echoed_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_for_another_host_inside_the_tunnel_is_refused() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("host", &config(&upstream, "host"));
-    let client = simp
-        .client("granted", &simp.ca_pem())
+    let skeep = Skeep::start("host", &config(&upstream, "host"));
+    let client = skeep
+        .client("granted", &skeep.ca_pem())
         .http1_only()
         .build()
         .unwrap();
@@ -447,9 +447,9 @@ async fn a_request_for_another_host_inside_the_tunnel_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn connection_cannot_name_host_to_have_it_removed() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("connhost", &config(&upstream, "connhost"));
-    let client = simp
-        .client("granted", &simp.ca_pem())
+    let skeep = Skeep::start("connhost", &config(&upstream, "connhost"));
+    let client = skeep
+        .client("granted", &skeep.ca_pem())
         .http1_only()
         .build()
         .unwrap();
@@ -472,10 +472,10 @@ async fn connection_cannot_name_host_to_have_it_removed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_allow_rule_passes_bytes_through_untouched() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("pass", &config(&upstream, "pass"));
+    let skeep = Skeep::start("pass", &config(&upstream, "pass"));
     // The client trusts the upstream's own CA and not the proxy's, so this only
     // succeeds if the proxy stays out of the TLS session.
-    let client = simp.client("allowed", &upstream.ca_pem).build().unwrap();
+    let client = skeep.client("allowed", &upstream.ca_pem).build().unwrap();
     let response = client
         .get(format!("https://localhost:{}/v1/models", upstream.port()))
         .send()
@@ -485,22 +485,22 @@ async fn an_allow_rule_passes_bytes_through_untouched() {
     let seen = json(response).await;
     assert!(seen["headers"].get("x-api-key").is_none());
     assert!(
-        simp.logs().contains(r#""decision":"passthrough""#),
+        skeep.logs().contains(r#""decision":"passthrough""#),
         "{}",
-        simp.logs()
+        skeep.logs()
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_are_refused_without_approval() {
     let upstream = Upstream::start(true).await;
-    let simp = Simp::start("deny", &config(&upstream, "deny"));
+    let skeep = Skeep::start("deny", &config(&upstream, "deny"));
     let target = format!("localhost:{}", upstream.port());
     let cases: &[Case] = &[
         ("no credentials", None, &target, "407"),
         (
             "wrong token",
-            Some(("granted", "simp_wrong")),
+            Some(("granted", "skeep_wrong")),
             &target,
             "407",
         ),
@@ -544,7 +544,7 @@ async fn connections_are_refused_without_approval() {
         ),
     ];
     for (name, auth, target, want) in cases {
-        let head = simp.connect(target, *auth).await;
+        let head = skeep.connect(target, *auth).await;
         assert!(
             head.starts_with(&format!("HTTP/1.1 {want}")),
             "{name}: wanted {want}, got {head:?}"
@@ -553,23 +553,23 @@ async fn connections_are_refused_without_approval() {
     assert_eq!(upstream.hits(), 0);
 
     // A caller that is not an agent does not keep its connection.
-    let head = simp.connect(&target, None).await.to_ascii_lowercase();
+    let head = skeep.connect(&target, None).await.to_ascii_lowercase();
     assert!(head.contains("connection: close"), "{head:?}");
 
     // An agent that may reach nothing causes no name lookup: it is refused for what
     // it is, where an agent with all access is told the name does not resolve.
-    let head = simp
+    let head = skeep
         .connect("no-such-name.invalid:443", Some(("nothing", TOKEN)))
         .await;
     assert!(head.starts_with("HTTP/1.1 403"), "{head:?}");
-    let head = simp
+    let head = skeep
         .connect("no-such-name.invalid:443", Some(("roamer", TOKEN)))
         .await;
     assert!(head.starts_with("HTTP/1.1 502"), "{head:?}");
 
-    let head = simp.connect(&target, Some(("granted", TOKEN))).await;
+    let head = skeep.connect(&target, Some(("granted", TOKEN))).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
-    assert!(!simp.logs().contains(TOKEN));
+    assert!(!skeep.logs().contains(TOKEN));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -577,8 +577,8 @@ async fn an_untrusted_upstream_certificate_fails_closed() {
     let upstream = Upstream::start(true).await;
     // The same policy, without trusting the upstream's CA.
     let config = config(&upstream, "untrusted").replace("extra_ca = [", "extra_ca = [] #[");
-    let simp = Simp::start("untrusted", &config);
-    let client = simp.client("granted", &simp.ca_pem()).build().unwrap();
+    let skeep = Skeep::start("untrusted", &config);
+    let client = skeep.client("granted", &skeep.ca_pem()).build().unwrap();
     let response = client
         .get(format!("https://localhost:{}/v1/models", upstream.port()))
         .send()
@@ -596,17 +596,17 @@ async fn an_untrusted_upstream_certificate_fails_closed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_http_is_forwarded_when_allowed_and_carries_no_secret() {
     let upstream = Upstream::start(false).await;
-    let simp = Simp::start("plain", &config(&upstream, "plain"));
+    let skeep = Skeep::start("plain", &config(&upstream, "plain"));
     let url = format!("http://localhost:{}/v1/models", upstream.port());
 
-    let allowed = simp.client("allowed", &simp.ca_pem()).build().unwrap();
+    let allowed = skeep.client("allowed", &skeep.ca_pem()).build().unwrap();
     let response = allowed.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(json(response).await["path"], "/v1/models");
 
     // This agent reaches the host only because a secret is bound to it, and a
     // secret is never sent in clear text: the request is refused, not sent bare.
-    let granted = simp.client("granted", &simp.ca_pem()).build().unwrap();
+    let granted = skeep.client("granted", &skeep.ca_pem()).build().unwrap();
     let hits = upstream.hits();
     let response = granted.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 403);
@@ -623,7 +623,7 @@ async fn plain_http_is_forwarded_when_allowed_and_carries_no_secret() {
         "nothing may reach the upstream server"
     );
 
-    let refused = simp.client("nothing", &simp.ca_pem()).build().unwrap();
+    let refused = skeep.client("nothing", &skeep.ca_pem()).build().unwrap();
     assert_eq!(refused.get(&url).send().await.unwrap().status(), 403);
 }
 
@@ -657,18 +657,18 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
 
     let upstream = Upstream::start(true).await;
     let ca = std::env::temp_dir().join(format!(
-        "simp-test-api-upstream-ca-{}.pem",
+        "skeep-test-api-upstream-ca-{}.pem",
         std::process::id()
     ));
     std::fs::write(&ca, &upstream.ca_pem).unwrap();
-    let simp = Simp::start(
+    let skeep = Skeep::start(
         "api",
         &format!(
             "[upstream]\nextra_ca = [\"{}\"]\n[store]\ndir = \"data\"\n[manage]\nlisten = \"127.0.0.1:0\"\n",
             ca.display()
         ),
     );
-    let manage_addr: SocketAddr = simp
+    let manage_addr: SocketAddr = skeep
         .logs()
         .lines()
         .find_map(|line| {
@@ -678,7 +678,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         })
         .expect("the management listener is logged");
     let base = format!("http://{manage_addr}");
-    let admin_token = std::fs::read_to_string(simp.dir.join("data/admin-token")).unwrap();
+    let admin_token = std::fs::read_to_string(skeep.dir.join("data/admin-token")).unwrap();
     let admin = Some(admin_token.as_str());
     let port = upstream.port();
 
@@ -688,7 +688,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         401
     );
     assert_eq!(
-        manage(&base, Some("simp_wrong"), Method::GET, "agents", None)
+        manage(&base, Some("skeep_wrong"), Method::GET, "agents", None)
             .await
             .0,
         401
@@ -737,12 +737,12 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     assert_eq!(agents.as_array().unwrap().len(), 1);
 
     let agent = |token: &str| {
-        let proxy = reqwest::Proxy::all(format!("http://{}", simp.addr))
+        let proxy = reqwest::Proxy::all(format!("http://{}", skeep.addr))
             .unwrap()
             .basic_auth("bot", token);
         reqwest::Client::builder()
             .proxy(proxy)
-            .tls_certs_only([reqwest::Certificate::from_pem(simp.ca_pem().as_bytes()).unwrap()])
+            .tls_certs_only([reqwest::Certificate::from_pem(skeep.ca_pem().as_bytes()).unwrap()])
             .timeout(Duration::from_secs(10))
             .http1_only()
             .build()
@@ -819,7 +819,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         format!("[::]:{}", manage_addr.port()),
         format!("[::ffff:127.0.0.1]:{}", manage_addr.port()),
     ] {
-        let head = simp.connect(&target, Some(("bot", &new_token))).await;
+        let head = skeep.connect(&target, Some(("bot", &new_token))).await;
         assert!(head.starts_with("HTTP/1.1 403"), "{target}: {head}");
     }
 
@@ -829,7 +829,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     // Deleting the agent closes a passthrough tunnel it already has open.
     let other = Upstream::start(false).await;
     let target = format!("127.0.0.1:{}", other.port());
-    let (mut open, head) = simp.tunnel(&target, Some(("bot", &new_token))).await;
+    let (mut open, head) = skeep.tunnel(&target, Some(("bot", &new_token))).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     let (status, _) = manage(&base, admin, Method::DELETE, "agents/bot", None).await;
     assert_eq!(status, 200);
@@ -839,7 +839,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         .expect("the tunnel stayed open after its agent was deleted");
     assert!(read.map_or(true, |n| n == 0), "the tunnel must be closed");
 
-    let logs = simp.logs();
+    let logs = skeep.logs();
     for secret in [
         CANARY,
         token.as_str(),
@@ -866,7 +866,7 @@ impl Idp {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let signer = Arc::new(simp::oidc::testing::Signer::new("test-key"));
+        let signer = Arc::new(skeep::oidc::testing::Signer::new("test-key"));
         let claims = Arc::new(std::sync::Mutex::new(json!({})));
         let forms = Arc::new(std::sync::Mutex::new(Vec::new()));
         let state = (issuer.clone(), signer, claims.clone(), forms.clone());
@@ -957,11 +957,11 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         .unwrap()
         .port();
     let base = format!("http://127.0.0.1:{port}");
-    let simp = Simp::start(
+    let skeep = Skeep::start(
         "oidc",
         &format!(
             "[store]\ndir = \"data\"\n[manage]\nlisten = \"127.0.0.1:{port}\"\n\
-             [oidc]\nissuer = \"{}\"\nclient_id = \"simp\"\npublic_url = \"{base}\"\n\
+             [oidc]\nissuer = \"{}\"\nclient_id = \"skeep\"\npublic_url = \"{base}\"\n\
              admins = [\"boss@example.com\"]\n",
             idp.issuer
         ),
@@ -974,7 +974,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     let now = jiff_now();
     let claims = |nonce: &str, email: &str| {
         json!({
-            "iss": idp.issuer, "aud": "simp", "sub": "subject-1", "exp": now + 300,
+            "iss": idp.issuer, "aud": "skeep", "sub": "subject-1", "exp": now + 300,
             "nonce": nonce, "email": email, "email_verified": true,
         })
     };
@@ -997,7 +997,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
             to.starts_with(&format!("{}/authorize?", idp.issuer)),
             "{to}"
         );
-        let (cookie, line) = set_cookie(&response, "simp_login").unwrap();
+        let (cookie, line) = set_cookie(&response, "skeep_login").unwrap();
         assert!(
             line.contains("HttpOnly") && line.contains("SameSite=Lax"),
             "{line}"
@@ -1007,7 +1007,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     let callback = |state: String, cookie: Option<String>| {
         let mut request = http.get(format!("{base}/auth/callback?code=the-code&state={state}"));
         if let Some(cookie) = cookie {
-            request = request.header("cookie", format!("simp_login={cookie}"));
+            request = request.header("cookie", format!("skeep_login={cookie}"));
         }
         async move { request.send().await.unwrap() }
     };
@@ -1023,7 +1023,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     assert_eq!(response.status(), 400);
     let response = callback(state.clone(), Some("someone-else".into())).await;
     assert_eq!(response.status(), 403);
-    assert!(set_cookie(&response, "simp_session").is_none());
+    assert!(set_cookie(&response, "skeep_session").is_none());
     let response = callback(state, Some(cookie)).await;
     assert_eq!(response.status(), 403);
 
@@ -1032,9 +1032,9 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     let state = field(&to, "state").unwrap();
     *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "boss@example.com");
     let response = callback(state.clone(), Some(cookie.clone())).await;
-    assert_eq!(response.status(), 302, "{}", simp.logs());
+    assert_eq!(response.status(), 302, "{}", skeep.logs());
     assert_eq!(response.headers()["location"], "/");
-    let (session, line) = set_cookie(&response, "simp_session").unwrap();
+    let (session, line) = set_cookie(&response, "skeep_session").unwrap();
     assert!(
         line.contains("HttpOnly") && line.contains("SameSite=Strict"),
         "{line}"
@@ -1055,7 +1055,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
 
     // The session is the person's, and a change needs its CSRF token.
     let with = |request: reqwest::RequestBuilder| {
-        request.header("cookie", format!("simp_session={session}"))
+        request.header("cookie", format!("skeep_session={session}"))
     };
     let who: serde_json::Value = with(http.get(format!("{base}/api/v1/session")))
         .send()
@@ -1094,7 +1094,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "guest@example.com");
     let response = callback(field(&to, "state").unwrap(), Some(cookie)).await;
     assert_eq!(response.status(), 403);
-    assert!(set_cookie(&response, "simp_session").is_none());
+    assert!(set_cookie(&response, "skeep_session").is_none());
 
     // A token made for an earlier sign-in does not answer a later one.
     let (to, cookie) = begin().await;
@@ -1123,7 +1123,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         401
     );
 
-    let logs = simp.logs();
+    let logs = skeep.logs();
     for secret in [session.as_str(), csrf.as_str(), "the-code"] {
         assert!(!logs.contains(secret), "a credential reached the log");
     }

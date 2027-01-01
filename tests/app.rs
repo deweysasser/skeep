@@ -3,13 +3,13 @@
 mod common;
 
 use common::{empty_config, json_lines, run};
-use simp::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
+use skeep::{EXIT_ERROR, EXIT_OK, EXIT_USAGE};
 
 #[test]
 fn version() {
     let r = run(&["--version"]);
     assert_eq!(r.code, EXIT_OK);
-    assert_eq!(r.stdout, format!("simp {}\n", simp::VERSION));
+    assert_eq!(r.stdout, format!("skeep {}\n", skeep::VERSION));
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn usage_errors_exit_2_on_stderr_only() {
 
 #[test]
 fn default_command_is_serve() {
-    let r = run(&["--config", "/nonexistent/simp.toml"]);
+    let r = run(&["--config", "/nonexistent/skeep.toml"]);
     assert_eq!(r.code, EXIT_ERROR);
     assert_eq!(r.stdout, "");
     assert!(r.stderr.contains("cannot read"), "{}", r.stderr);
@@ -69,7 +69,7 @@ fn check_reports_on_stdout() {
 
 #[test]
 fn check_refuses_a_bad_file() {
-    let path = std::env::temp_dir().join(format!("simp-bad-{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!("skeep-bad-{}.toml", std::process::id()));
     std::fs::write(&path, "[[agent]]\nname = \"a\"\ntoken_sha256 = \"short\"\n").unwrap();
     let r = run(&["check", "--config", path.to_str().unwrap()]);
     assert_eq!(r.code, EXIT_ERROR);
@@ -79,7 +79,7 @@ fn check_refuses_a_bad_file() {
 
 #[test]
 fn token_prints_a_token_and_its_hash() {
-    use simp::secret::{Secret, TokenHash};
+    use skeep::secret::{Secret, TokenHash};
 
     let r = run(&["token"]);
     assert_eq!(r.code, EXIT_OK);
@@ -94,7 +94,7 @@ fn token_prints_a_token_and_its_hash() {
         .unwrap()
         .strip_prefix("token_sha256: ")
         .unwrap();
-    assert!(token.starts_with("simp_"), "{token}");
+    assert!(token.starts_with("skeep_"), "{token}");
     assert!(
         TokenHash::from_hex(hash)
             .unwrap()
@@ -126,7 +126,7 @@ fn logs_are_json_on_stderr() {
     let lines = json_lines(&r.stderr);
     assert_eq!(lines.len(), 2, "{}", r.stderr);
     assert_eq!(lines[0]["message"], "Starting");
-    assert_eq!(lines[0]["version"], simp::VERSION);
+    assert_eq!(lines[0]["version"], skeep::VERSION);
     assert_eq!(lines[0]["command"], "check");
     assert_eq!(lines[0]["level"], "debug");
     assert_eq!(lines[0]["severity"], "DEBUG");
@@ -138,7 +138,7 @@ fn logs_are_json_on_stderr() {
 fn level_directives() {
     let config = empty_config("directives");
     let r = run(&[
-        "--log-level=warn,simp::commands=debug",
+        "--log-level=warn,skeep::commands=debug",
         "check",
         "--config",
         config.to_str().unwrap(),

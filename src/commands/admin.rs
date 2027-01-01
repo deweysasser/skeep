@@ -1,4 +1,4 @@
-//! Commands that manage a running simp through its API: `status`, `agent`, `secret`,
+//! Commands that manage a running skeep through its API: `status`, `agent`, `secret`,
 //! `rule`, `log` and `audit`. They do nothing the API does not offer.
 
 use std::io::{IsTerminal, Write};
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use super::{Context, Run, RunFuture};
 
 /// Environment variable that holds an API token, used in place of the token file.
-const TOKEN_ENV: &str = "SIMP_API_TOKEN";
+const TOKEN_ENV: &str = "SKEEP_API_TOKEN";
 
 /// How to reach the management API.
 #[derive(Debug, Clone, Args)]
@@ -21,16 +21,16 @@ pub struct ApiArgs {
     /// Address of the management API.
     #[arg(
         long,
-        env = "SIMP_API",
+        env = "SKEEP_API",
         default_value = "http://127.0.0.1:3129",
         global = true
     )]
     pub api: String,
 
-    /// File holding an API token. The `SIMP_API_TOKEN` variable, when set, is used instead.
+    /// File holding an API token. The `SKEEP_API_TOKEN` variable, when set, is used instead.
     #[arg(
         long,
-        env = "SIMP_TOKEN_FILE",
+        env = "SKEEP_TOKEN_FILE",
         default_value = "data/admin-token",
         global = true
     )]
@@ -230,7 +230,7 @@ impl ApiArgs {
         body: Option<Value>,
     ) -> anyhow::Result<Value> {
         let token = self.token()?;
-        // Never through a proxy: the environment may well name simp itself as one.
+        // Never through a proxy: the environment may well name skeep itself as one.
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(15))
@@ -249,8 +249,8 @@ impl ApiArgs {
         let status = response.status();
         let answer: Option<Value> = serde_json::from_slice(&response.bytes().await?).ok();
         if status.is_success() {
-            // Anything can answer 200 on a port. Only simp's API answers in JSON.
-            answer.ok_or_else(|| anyhow!("{} did not answer as the simp API does", self.api))
+            // Anything can answer 200 on a port. Only skeep's API answers in JSON.
+            answer.ok_or_else(|| anyhow!("{} did not answer as the skeep API does", self.api))
         } else {
             let answer = answer.unwrap_or(Value::Null);
             bail!(
@@ -652,7 +652,7 @@ impl AuditArgs {
             let path = format!("audit?limit={page}{before}");
             let answer = self.api.call(reqwest::Method::GET, &path, None).await?;
             let Value::Array(changes) = answer else {
-                bail!("{} did not answer as the simp API does", self.api.api);
+                bail!("{} did not answer as the skeep API does", self.api.api);
             };
             let last = changes.len() < page;
             all.extend(changes);

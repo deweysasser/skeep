@@ -1,4 +1,4 @@
-# Example configuration for simp. Check a file with: simp check --config simp.toml
+# Example configuration for skeep. Check a file with: skeep check --config skeep.toml
 #
 # Relative paths are relative to this file's directory.
 
@@ -37,7 +37,7 @@ host = "api.github.com"
 header = "Authorization"
 format = "Bearer {secret}"       # default is "{secret}"
 
-# An agent. Make a token and its hash with: simp token
+# An agent. Make a token and its hash with: skeep token
 [[agent]]
 name = "claude"
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

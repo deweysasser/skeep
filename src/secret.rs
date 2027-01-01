@@ -124,7 +124,7 @@ pub fn generate_token() -> anyhow::Result<Secret> {
     aws_lc_rs::rand::fill(bytes.as_mut())
         .map_err(|_| anyhow::anyhow!("the system random source failed"))?;
     let text = format!(
-        "simp_{}",
+        "skeep_{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_ref())
     );
     Ok(Secret::new(text.into_bytes()))
@@ -147,7 +147,7 @@ mod tests {
         let hash = TokenHash::of(&token);
         let parsed = TokenHash::from_hex(&hash.to_hex()).unwrap();
         assert!(parsed.matches(&token));
-        assert!(!parsed.matches(&Secret::new(b"simp_wrong".to_vec())));
+        assert!(!parsed.matches(&Secret::new(b"skeep_wrong".to_vec())));
     }
 
     #[test]
@@ -163,6 +163,6 @@ mod tests {
         let a = generate_token().unwrap();
         let b = generate_token().unwrap();
         assert_ne!(a.expose(), b.expose());
-        assert_eq!(a.expose().len(), "simp_".len() + 43);
+        assert_eq!(a.expose().len(), "skeep_".len() + 43);
     }
 }

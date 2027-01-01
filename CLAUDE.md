@@ -27,7 +27,7 @@ make vet          # cargo fmt --check + clippy --all-targets -D warnings (pedant
 make deny         # cargo-deny (install with `make tools`)
 cargo test --test proxy                  # end-to-end proxy tests only
 cargo test -- injects_the_secret         # one test by name
-cargo run -- check --config simp.toml    # validate a configuration
+cargo run -- check --config skeep.toml    # validate a configuration
 ```
 
 `cargo` is in `~/.cargo/bin`, which is not always on `PATH` in this environment.
@@ -88,11 +88,11 @@ Things that are easy to get wrong here:
 
 - Unit tests sit beside the code. `net.rs` and `policy.rs` hold the address and decision tables; add a row there when
   a rule changes.
-- `tests/proxy.rs` runs the whole program in-process (`Simp::start`), a real TLS upstream (`Upstream::start`) and
+- `tests/proxy.rs` runs the whole program in-process (`Skeep::start`), a real TLS upstream (`Upstream::start`) and
   reqwest as the agent. It uses a canary secret and asserts that neither it nor the agent token appears in the logs.
   New behaviour in `proxy.rs` needs a test here. `the_api_manages_agents_and_secrets_while_the_proxy_runs` covers
   managed mode end to end.
-- `local/` (ignored by git) holds a managed-mode instance for trying things by hand: `cd local && ../target/release/simp`.
+- `local/` (ignored by git) holds a managed-mode instance for trying things by hand: `cd local && ../target/release/skeep`.
 - `tests/app.rs`, `binary.rs`, `stats.rs`, `logging.rs` are the template's, adapted to the `check` and `token` commands.
 
 `wiki/Design.md` is the source of truth for intent. Read it before proposing architecture, and update it when a design
@@ -101,7 +101,7 @@ open decisions at the end. Where the two disagree, Design wins.
 
 ## What this is
 
-SIMP (working name: Secret Injecting Management Proxy) is an egress proxy for AI agents that injects credentials into
+skeep (short for "secrets keeper"; first called SIMP) is an egress proxy for AI agents that injects credentials into
 outbound requests so that an agent can *use* a secret without ever *knowing* it. It is inspired by
 [OneCLI](https://onecli.sh/) but targets a homelab or small team (several users, several agents) and is meant to be
 genuinely free software.

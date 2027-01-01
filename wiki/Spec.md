@@ -1,11 +1,11 @@
-# SIMP specification (draft)
+# skeep specification (draft)
 
 Elaborates [[Design]]. Where the two disagree, Design wins and this file is wrong. Everything here that Design does
 not state is a proposal; the ones most worth arguing about are collected in [Open decisions](#open-decisions).
 
 ## 1. Purpose
 
-SIMP is an egress proxy for AI agents. It does three jobs:
+skeep is an egress proxy for AI agents. It does three jobs:
 
 1. **Secret injection.** It adds credentials to an agent's outbound requests, so the agent can use a secret without
    ever holding it.
@@ -16,7 +16,7 @@ SIMP is an egress proxy for AI agents. It does three jobs:
 
 Target: a homelab or small team. A handful of users, tens of agents, one instance.
 
-The whole of SIMP is a security surface. It holds every credential its agents use and it is the wall between those
+The whole of skeep is a security surface. It holds every credential its agents use and it is the wall between those
 agents and the network, so an agent is treated as hostile throughout: assume it has been prompt-injected and is
 actively trying to read a secret, send one somewhere else, or reach something it should not. §11 states what that
 requires.
@@ -26,8 +26,8 @@ requires.
 - Hiding stored secrets from an admin.
 - Multi-tenant or hosted operation, high availability, horizontal scaling.
 - Local user accounts and passwords. Users authenticate by OIDC only.
-- Controlling traffic that does not go through the proxy. SIMP is a control point only if the agent's network has no
-  other route out; that is the deployer's firewall, not SIMP.
+- Controlling traffic that does not go through the proxy. skeep is a control point only if the agent's network has no
+  other route out; that is the deployer's firewall, not skeep.
 
 ## 2. Terms
 
@@ -40,8 +40,8 @@ requires.
 | Binding | The part of a secret that says where it applies: host, port, path, and injection method. |
 | Grant | A record that a principal (user or agent) may use a secret. |
 | Network rule | An allow or deny rule for an endpoint, independent of any secret. |
-| Intercept | SIMP terminates the agent's TLS, reads the requests, and opens its own TLS connection upstream. |
-| Passthrough | SIMP relays bytes without reading them. |
+| Intercept | skeep terminates the agent's TLS, reads the requests, and opens its own TLS connection upstream. |
+| Passthrough | skeep relays bytes without reading them. |
 
 ## 3. Architecture
 
@@ -60,14 +60,14 @@ change takes effect on the next request and a request never waits on the databas
 
 ### 4.1 How an agent connects
 
-SIMP is an explicit HTTP forward proxy. An agent is configured with the standard variables:
+skeep is an explicit HTTP forward proxy. An agent is configured with the standard variables:
 
 ```
-HTTPS_PROXY=http://<agent-name>:<token>@simp.example:3128
-HTTP_PROXY=http://<agent-name>:<token>@simp.example:3128
+HTTPS_PROXY=http://<agent-name>:<token>@skeep.example:3128
+HTTP_PROXY=http://<agent-name>:<token>@skeep.example:3128
 ```
 
-and with SIMP's CA certificate in its trust store (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, or the
+and with skeep's CA certificate in its trust store (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, or the
 system store).
 
 - The agent authenticates with `Proxy-Authorization: Basic`, the token as the password.
@@ -87,10 +87,10 @@ For `CONNECT host:port` (the normal case):
 3. Evaluate policy on (agent, host, address, port). The result is `deny`, `passthrough`, or `intercept`. See §6.
 4. `deny`: answer `403` with a body that names the reason and the rule. Log it.
 5. `passthrough`: connect, answer `200`, relay bytes both ways.
-6. `intercept`: answer `200`, present a leaf certificate for `host` signed by SIMP's CA, and handle each request inside
+6. `intercept`: answer `200`, present a leaf certificate for `host` signed by skeep's CA, and handle each request inside
    the tunnel as in §4.3.
 
-Plain HTTP requests (absolute-URI form, no `CONNECT`) go through the same policy. SIMP can read them regardless, but
+Plain HTTP requests (absolute-URI form, no `CONNECT`) go through the same policy. skeep can read them regardless, but
 it injects a secret into a plain HTTP request only if the binding explicitly allows clear-text injection.
 
 ### 4.3 Intercepted requests
@@ -105,7 +105,7 @@ For each request inside an intercepted connection:
 3. Remove whatever the agent sent in each location a matching binding writes to, then write the secret there. An agent
    cannot override an injected credential.
 4. If no binding matches, forward the request unchanged. The endpoint is still approved.
-5. Forward over a TLS connection to upstream that SIMP verifies against the system roots plus any CA certificates the
+5. Forward over a TLS connection to upstream that skeep verifies against the system roots plus any CA certificates the
    admin has added (homelab services with a private CA).
 6. Relay the response.
 
@@ -117,7 +117,7 @@ Requirements:
 - Hop-by-hop and proxy headers (`Proxy-Authorization` among them) never reach upstream.
 - An upstream connection that has carried an injected secret is reused only for the same agent and the same host.
   Connections are never shared between agents.
-- SIMP does not follow redirects. A redirect goes back to the agent, and the agent's next request is judged as any
+- skeep does not follow redirects. A redirect goes back to the agent, and the agent's next request is judged as any
   other, so a redirect cannot carry a secret to a new host.
 
 ### 4.4 Injection methods
@@ -130,14 +130,14 @@ Requirements:
 | Placeholder | Replaces a fixed dummy string, wherever it appears in headers or URL, with the secret. |
 
 Placeholder exists because many SDKs refuse to start without an API key in the environment. The agent is given a
-dummy such as `simp-placeholder-github`, and SIMP swaps it on the way out. It is replaced only in requests that match
+dummy such as `skeep-placeholder-github`, and skeep swaps it on the way out. It is replaced only in requests that match
 the binding; anywhere else the dummy goes out as the meaningless string it is.
 
 ### 4.5 What keeps a secret secret
 
 - A secret is written only into requests that match one of its bindings. An agent cannot have it sent to another host.
 - A secret value never appears in a log, an error message, an API response, or the UI after it is saved.
-- Upstream can still echo a credential back (a debug endpoint that returns request headers). SIMP replaces any
+- Upstream can still echo a credential back (a debug endpoint that returns request headers). skeep replaces any
   response header value that contains an injected value. Bodies are not searched, so binding a secret to a host that
   reflects requests is the binder's mistake.
 
@@ -161,14 +161,14 @@ checked when a grant is made, and the grant is refused if it would create the co
   environment, never stored beside the data.
 - **1Password.** An admin connects system-level vaults; a user connects their own. A secret holds an
   `op://vault/item/field` reference, and the value is read at request time and cached in memory for a short TTL.
-  Rotating the item in 1Password rotates it in SIMP.
-- **OAuth connection.** An admin registers SIMP as an OAuth client of a provider (Google, GitHub, …) with the scopes
+  Rotating the item in 1Password rotates it in skeep.
+- **OAuth connection.** An admin registers skeep as an OAuth client of a provider (Google, GitHub, …) with the scopes
   and the host bindings for that provider's API. A user clicks "connect", completes the provider's consent screen, and
-  SIMP stores the refresh token. The secret's value is a current access token, which SIMP refreshes as needed. This is
+  skeep stores the refresh token. The secret's value is a current access token, which skeep refreshes as needed. This is
   what Design calls the OIDC client feature; the protocol is OAuth 2.0 authorization code flow, with OIDC used only to
   label the connection with the account it belongs to.
 
-A provider failure (vault unreachable, refresh token revoked) fails the request with `502` and a reason. SIMP does not
+A provider failure (vault unreachable, refresh token revoked) fails the request with `502` and a reason. skeep does not
 forward the request without the credential.
 
 ## 6. Authorization
@@ -218,19 +218,19 @@ Evaluation, first match wins:
 
 1. An explicit deny rule → `deny`.
 2. The agent has a secret with a binding for this host and port → `intercept`.
-3. An explicit allow rule → `passthrough`. SIMP does not put itself in the stream, so pinned-certificate clients work.
+3. An explicit allow rule → `passthrough`. skeep does not put itself in the stream, so pinned-certificate clients work.
 4. The agent has "all access" and the resolved address is public → `passthrough`.
 5. Otherwise → `deny`.
 
 "Private" means everything that is not globally routable: RFC 1918, loopback, link-local (which covers cloud metadata
-at 169.254.169.254), CGNAT 100.64.0.0/10, IPv6 ULA and link-local, and the addresses of SIMP itself. "All access" never
+at 169.254.169.254), CGNAT 100.64.0.0/10, IPv6 ULA and link-local, and the addresses of skeep itself. "All access" never
 reaches these; only steps 2 and 3 do.
 
-Named sets give shortcuts for common cases. `tailnet` is the tailnet SIMP's host is attached to, read from the local
+Named sets give shortcuts for common cases. `tailnet` is the tailnet skeep's host is attached to, read from the local
 tailscaled (its address range and MagicDNS suffix); the set is empty when there is none.
 
 Passthrough `CONNECT` carries any TCP protocol, so an allow rule for `host:22` gives an agent SSH through the proxy.
-For passthrough to port 443, SIMP reads the TLS ClientHello and refuses the connection if the SNI is not the host that
+For passthrough to port 443, skeep reads the TLS ClientHello and refuses the connection if the SNI is not the host that
 was approved.
 
 ## 7. Agents and tokens
@@ -246,7 +246,7 @@ was approved.
 
 ## 8. Control plane
 
-The API is the product; the UI is one client of it. Anything that can be done to SIMP can be done through the API, and
+The API is the product; the UI is one client of it. Anything that can be done to skeep can be done through the API, and
 the UI has no private endpoints. The API is described by an OpenAPI document that the server publishes.
 
 **Callers.** A human logs in by OIDC against one of the configured issuers and gets a session cookie. A program
@@ -292,7 +292,7 @@ Prometheus metrics for request counts by decision, provider latency and failures
   location. Everything else is in the store and edited through the API.
 - Each stored secret is sealed with an AEAD cipher under a key derived from the master key, with a fresh nonce and
   with the record's identity as associated data, so a ciphertext moved to another row does not decrypt.
-- SIMP refuses to start if the master key file or the data directory is readable by group or other.
+- skeep refuses to start if the master key file or the data directory is readable by group or other.
 - Backup is a copy of the data directory plus the master key.
 
 ## 11. Security requirements
@@ -304,7 +304,7 @@ Prometheus metrics for request counts by decision, provider latency and failures
 | Agent | to read a secret | Values never travel toward the agent (§4.5); nothing in the proxy's replies or errors contains one. |
 | Agent | to send a secret to another destination | Bindings (§4.3), the `Host` check, no redirect following, per-agent upstream connections. |
 | Agent | to reach a forbidden address | Policy on the resolved address (§6.3); one resolution per connection. |
-| Agent | to reach SIMP's own management API | The proxy refuses its own addresses; agent tokens are not accepted by the API. |
+| Agent | to reach skeep's own management API | The proxy refuses its own addresses; agent tokens are not accepted by the API. |
 | User | another user's secrets, or admin rights | One authorization layer checked on every API call, per object. |
 | Upstream server | to crash or confuse the proxy | Strict HTTP parsing, size and time limits, no body interpretation. |
 | Network neighbour | an agent token | TLS on the proxy listener. |
@@ -314,7 +314,7 @@ Accepted, and stated so nobody assumes otherwise:
 
 - An agent can do anything its secrets allow at the bound host. A GitHub token injected for `api.github.com` lets a
   hostile agent push to any repository that token can write. Narrow the credential at the provider.
-- An agent with a passthrough route can send out any data it holds. SIMP protects secrets it injects, not files the
+- An agent with a passthrough route can send out any data it holds. skeep protects secrets it injects, not files the
   agent can read.
 - An admin, or anyone with the master key and the data directory, has every secret.
 
@@ -332,7 +332,7 @@ Accepted, and stated so nobody assumes otherwise:
    handles raw strings for hosts, addresses, header names or patterns.
 5. **Limits everywhere.** Header size and count, time to complete `CONNECT`, time to complete a TLS handshake, idle
    time, connections per agent, connections in total, leaf certificate cache size. Before an agent has authenticated,
-   SIMP does no DNS lookup and no work that grows with the input.
+   skeep does no DNS lookup and no work that grows with the input.
 6. **An injected value must be a legal header value.** A secret containing a line break or control character fails
    the request; it is never written.
 7. **Address classification is an allowlist.** An address is public only if it is positively known to be globally
@@ -344,7 +344,7 @@ Accepted, and stated so nobody assumes otherwise:
     validated. Session cookies are `Secure`, `HttpOnly`, `SameSite=Strict`, and state-changing requests carry a CSRF
     token. The UI is served with a content security policy that allows no inline script. Repeated authentication
     failures are rate-limited on both listeners.
-11. **SIMP's own outbound calls obey the address policy.** A URL that a user supplies (a vault endpoint, for example)
+11. **skeep's own outbound calls obey the address policy.** A URL that a user supplies (a vault endpoint, for example)
     is fetched under the same private-address rules as an agent's request, so the management API cannot be used to
     probe the internal network.
 12. **Everything shown in the UI or written to a log that came from an agent or an upstream is data.** Hostnames,
@@ -375,12 +375,12 @@ Rust, started from the `deweysasser/rust-program` template, and keeping what the
   rustls and aws-lc-rs; nothing links OpenSSL.
 
 The licence is AGPL-3.0, replacing the template's MIT `LICENSE` and the `license` field in `Cargo.toml`. Two things
-follow. Section 13 of the AGPL gives anyone who uses SIMP over a network the right to its source, so the UI and the
+follow. Section 13 of the AGPL gives anyone who uses skeep over a network the right to its source, so the UI and the
 API each state the running version and where its source is. And `deny.toml` keeps its allowlist of permissive
 licences for dependencies: all of them can be combined into an AGPL program, and a dependency under anything else
 still needs a decision.
 
-SIMP adds commands to the template's CLI: one to run the server, and administrative ones that need access to the
+skeep adds commands to the template's CLI: one to run the server, and administrative ones that need access to the
 data directory, not the API (print the CA certificate, rotate the master key).
 
 Performance matters in the data plane and nowhere else:
@@ -413,7 +413,7 @@ Where speed and safety conflict, safety wins, and the conflict is written down.
    A first cut of steps 2 and 3 exists for a single administrator: store, API, CLI and UI, without users, OIDC or
    further API tokens. The first API token is written to a file in the store directory (open decision 6).
 2. Store, the complete API, API tokens, OIDC login, the admin/user/agent grant model, dynamic agent creation, audit
-   log. SIMP is usable from scripts at the end of this step.
+   log. skeep is usable from scripts at the end of this step.
 3. Web UI, built only on the API from step 2.
 4. Network rules in full: private address handling, named sets, tailnet.
 5. 1Password provider, then OAuth connections.

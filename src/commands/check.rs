@@ -12,7 +12,7 @@ use crate::config::Config;
 #[derive(Debug, Clone, Args)]
 pub struct CheckArgs {
     /// Configuration file.
-    #[arg(long, short, env = "SIMP_CONFIG", default_value = "simp.toml")]
+    #[arg(long, short, env = "SKEEP_CONFIG", default_value = "skeep.toml")]
     pub config: PathBuf,
 }
 

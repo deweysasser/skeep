@@ -1,6 +1,6 @@
-# Working name: SIMP
+# Name: skeep
 
-Secret Injecting Management Proxy.  Because it amuses me.
+Short for "secrets keeper".  First called SIMP (Secret Injecting Management Proxy), because it amused me.
 
 # Design
 
@@ -25,7 +25,7 @@ Design decisions:
 
 Useful features:
 - 1Password and other future vault integration -- you can make secrets available via existing secrets management systems
-- OIDC client -- one of the first class features is the SIMP.  A user can log in to e.g. Google or GitHub with OIDC and grant use of those secrets to an agent
+- OIDC client -- one of the first class features is the skeep.  A user can log in to e.g. Google or GitHub with OIDC and grant use of those secrets to an agent
 
 
 This implies that a user has at least limited rights to manage an agent.
@@ -49,7 +49,7 @@ An agent may:
 - access arbitrary network resources via the proxy
 - it will ONLY be connected to approved network endpoints
 - any endpoint for which it has a secret is considered approved
-- additional network endpoints can also be improved, in which case the SIMP does *not* inject itself into the stream (e.g. Windows Update, which uses a pinned certificate)
+- additional network endpoints can also be improved, in which case the skeep does *not* inject itself into the stream (e.g. Windows Update, which uses a pinned certificate)
 - be granted "all access" as a default.  "all access" means access to all non-private addresses
 - private addresses (RFC 1918) are restricted unless specifically allowed
 

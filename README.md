@@ -1,8 +1,8 @@
-# simp
+# skeep
 
-Secret Injecting Management Proxy: an egress proxy for AI agents.
+A secrets keeper: an egress proxy for AI agents.
 
-An agent sends its traffic through simp. Simp adds credentials to the requests the agent is allowed to make, so the
+An agent sends its traffic through skeep. Skeep adds credentials to the requests the agent is allowed to make, so the
 agent can use a secret without ever holding it, and it refuses connections to anything that has not been approved.
 
 Design and specification are in [wiki/Design.md](wiki/Design.md) and [wiki/Spec.md](wiki/Spec.md).
@@ -15,9 +15,9 @@ too: a store, a management API, command-line management and a web UI, for a sing
 Working:
 
 - Agents authenticate with a token (`Proxy-Authorization`).
-- **Intercept**: for a host an agent holds a secret for, simp terminates TLS with its own CA, sets the secret in a
+- **Intercept**: for a host an agent holds a secret for, skeep terminates TLS with its own CA, sets the secret in a
   header on each matching request, and forwards over verified TLS. HTTP/1.1 and HTTP/2.
-- **Passthrough**: for a host approved by a rule, or any public address for an agent with `all_access`, simp relays
+- **Passthrough**: for a host approved by a rule, or any public address for an agent with `all_access`, skeep relays
   bytes untouched.
 - **Deny** for everything else. Private addresses are never reached by `all_access`, only by a rule or a secret.
 - Plain `http://` requests are forwarded when a rule or `all_access` approves the destination, and never carry a
@@ -26,7 +26,7 @@ Working:
   send data out through DNS. An agent with `all_access`, or covered by a rule about addresses, still causes lookups.
 
 - **Managed mode** (`[store]` in the configuration): agents, secrets and rules live in SQLite with secret values
-  sealed under a master key, and are changed while the proxy runs through the API, the `simp agent`, `secret` and
+  sealed under a master key, and are changed while the proxy runs through the API, the `skeep agent`, `secret` and
   `rule` commands, or the UI. A change takes effect on the next request. See "Managed mode" below.
 
 Not built yet: users and the admin/user grant model (whoever signs in is an administrator or is refused), API
@@ -38,11 +38,11 @@ timeouts. WebSocket upgrade through an intercepted connection is written but has
 ## Try it
 
 ```bash
-make                                  # builds target/release/simp
-cp simp.example.toml simp.toml        # then edit it
-target/release/simp token             # prints a token and the hash for the configuration file
-target/release/simp check             # checks simp.toml
-target/release/simp                   # runs the proxy; creates ca.pem and ca-key.pem on first start
+make                                  # builds target/release/skeep
+cp skeep.example.toml skeep.toml        # then edit it
+target/release/skeep token             # prints a token and the hash for the configuration file
+target/release/skeep check             # checks skeep.toml
+target/release/skeep                   # runs the proxy; creates ca.pem and ca-key.pem on first start
 ```
 
 Then, as the agent:
@@ -51,16 +51,16 @@ Then, as the agent:
 export HTTPS_PROXY=http://<agent-name>:<token>@127.0.0.1:3128
 export HTTP_PROXY=$HTTPS_PROXY
 export SSL_CERT_FILE=/path/to/ca.pem          # or NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE, curl --cacert
-curl https://api.github.com/user              # arrives with the Authorization header simp adds
+curl https://api.github.com/user              # arrives with the Authorization header skeep adds
 ```
 
-`SSL_CERT_FILE` replaces the trust store, which then holds only simp's CA; passthrough connections present the
+`SSL_CERT_FILE` replaces the trust store, which then holds only skeep's CA; passthrough connections present the
 site's real certificate and need the system's authorities too. Append `ca.pem` to a copy of the system bundle, or use
 a variable that adds to the store (`NODE_EXTRA_CA_CERTS`).
 
 ## Configuration
 
-One TOML file, `simp.toml` by default (`--config`, `SIMP_CONFIG`). See [simp.example.toml](simp.example.toml) for
+One TOML file, `skeep.toml` by default (`--config`, `SKEEP_CONFIG`). See [skeep.example.toml](skeep.example.toml) for
 every setting. A file with any mistake in it is refused as a whole.
 
 A connection is judged in this order, and the first match wins:
@@ -84,44 +84,44 @@ replaced. If the upstream certificate does not verify, the request is not sent.
 listen = "127.0.0.1:3128"
 
 [store]
-dir = "data"                  # simp.db, master.key and admin-token; created on first start, owner-only
+dir = "data"                  # skeep.db, master.key and admin-token; created on first start, owner-only
 
 [manage]
 listen = "127.0.0.1:3129"     # the API and the UI
 ```
 
 With `[store]`, the file defines no secrets, agents or rules. The first start writes an API token to
-`data/admin-token`. The commands read it from `--token-file` (default `data/admin-token`) or `SIMP_API_TOKEN`, and
-reach the API at `--api` or `SIMP_API`.
+`data/admin-token`. The commands read it from `--token-file` (default `data/admin-token`) or `SKEEP_API_TOKEN`, and
+reach the API at `--api` or `SKEEP_API`.
 
 People sign in to the UI, at the `[manage]` address, with OIDC:
 
 ```toml
 [oidc]
-issuer = "https://auth.example.com/application/o/simp/"   # exactly as the provider names itself
-client_id = "simp"
+issuer = "https://auth.example.com/application/o/skeep/"   # exactly as the provider names itself
+client_id = "skeep"
 client_secret_file = "oidc-client-secret"   # leave out for a public client; PKCE is always used
-public_url = "https://simp.example.com"     # how a browser reaches the UI; https unless on this machine
+public_url = "https://skeep.example.com"     # how a browser reaches the UI; https unless on this machine
 admins = ["you@example.com"]                # subjects, or email addresses the provider has verified
-admin_group = "simp-admins"                 # and/or a group from the `groups` claim
+admin_group = "skeep-admins"                 # and/or a group from the `groups` claim
 ```
 
 Register `<public_url>/auth/callback` as the redirect address at the provider. There is no user model yet: someone
 who signs in and is not an administrator is refused. A session lasts 12 hours and does not survive a restart. Without
-`[oidc]`, or to get in before it works, `simp ui` prints a link that opens the UI signed in with the API token.
+`[oidc]`, or to get in before it works, `skeep ui` prints a link that opens the UI signed in with the API token.
 
 ```bash
-simp ui                                                # a link to the UI, signed in with the API token
-simp status
-printf %s "$KEY" | simp secret set github --host api.github.com --header Authorization --format 'Bearer {secret}'
-simp agent add claude --all-access --secret github     # prints the agent's token, once
-simp agent set claude --secret github:read             # read methods only; takes effect on the next request
-simp agent set claude --no-secrets                     # takes every secret away
-simp agent token claude                                # replaces the token
-simp rule add allow 10.0.0.5 --port 443 --agent claude
-simp rule add deny '*.example.com'
-simp log                                               # what the proxy has just done
-simp audit                                             # management changes
+skeep ui                                                # a link to the UI, signed in with the API token
+skeep status
+printf %s "$KEY" | skeep secret set github --host api.github.com --header Authorization --format 'Bearer {secret}'
+skeep agent add claude --all-access --secret github     # prints the agent's token, once
+skeep agent set claude --secret github:read             # read methods only; takes effect on the next request
+skeep agent set claude --no-secrets                     # takes every secret away
+skeep agent token claude                                # replaces the token
+skeep rule add allow 10.0.0.5 --port 443 --agent claude
+skeep rule add deny '*.example.com'
+skeep log                                               # what the proxy has just done
+skeep audit                                             # management changes
 ```
 
 A secret's binding and a grant each name the methods they cover: `read` (`GET`, `HEAD`, `OPTIONS`), `write` (read,
@@ -149,7 +149,7 @@ it is no longer allowed; a WebSocket that was opened with a secret is closed by 
   a destination for certain, write the `deny` rule with `cidr`.
 - Anyone who can read the configuration file has the secrets in it. In managed mode, anyone who can read the store
   directory has the master key, and with the API token can grant any secret to an agent of their own.
-- Simp controls only the traffic sent through it. The agent's network must have no other way out.
+- Skeep controls only the traffic sent through it. The agent's network must have no other way out.
 
 ## Development
 

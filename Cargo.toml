@@ -1,5 +1,5 @@
 [package]
-name = "simp"
+name = "skeep"
 # Builds take their version from git (see build.rs); this is the fallback.
 version = "0.0.0"
 edition = "2024"

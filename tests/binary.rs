@@ -6,7 +6,7 @@ use assert_cmd::assert::OutputAssertExt;
 use predicates::prelude::*;
 
 fn bin() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_simp"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_skeep"));
     for var in ["LOG_LEVEL", "LOG_FORMAT", "LOG_TARGET", "RUST_LOG"] {
         cmd.env_remove(var);
     }
@@ -15,7 +15,7 @@ fn bin() -> Command {
 
 /// An empty configuration file: valid, and allows nothing.
 fn empty_config(name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("simp-bin-{name}-{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!("skeep-bin-{name}-{}.toml", std::process::id()));
     std::fs::write(&path, "[proxy]\nlisten = \"127.0.0.1:0\"\n").expect("write config");
     path
 }
@@ -46,7 +46,7 @@ fn usage_error_exits_2() {
 fn environment_configures_everything() {
     bin()
         .arg("check")
-        .env("SIMP_CONFIG", empty_config("env"))
+        .env("SKEEP_CONFIG", empty_config("env"))
         .env("LOG_LEVEL", "debug")
         .env("LOG_TARGET", "ecs")
         .assert()
@@ -62,7 +62,7 @@ fn version_comes_from_the_build() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(format!("simp {}\n", simp::VERSION));
+        .stdout(format!("skeep {}\n", skeep::VERSION));
 }
 
 /// SIGINT stops the proxy, which is the proxy doing its job: the exit status is 0.
@@ -71,10 +71,10 @@ fn version_comes_from_the_build() {
 fn interrupt_stops_the_proxy_cleanly() {
     use std::time::Duration;
 
-    let dir = std::env::temp_dir().join(format!("simp-bin-serve-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("skeep-bin-serve-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create dir");
-    let config = dir.join("simp.toml");
+    let config = dir.join("skeep.toml");
     std::fs::write(&config, "[proxy]\nlisten = \"127.0.0.1:0\"\n").expect("write config");
 
     let child = bin()

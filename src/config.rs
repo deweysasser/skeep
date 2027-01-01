@@ -668,7 +668,7 @@ mod tests {
     const HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
     fn parse(text: &str) -> anyhow::Result<Config> {
-        Config::parse(text, Path::new("/etc/simp"), &|name| {
+        Config::parse(text, Path::new("/etc/skeep"), &|name| {
             (name == "SET").then(|| "from-env".to_string())
         })
     }
@@ -681,7 +681,7 @@ mod tests {
     fn empty_file_is_a_proxy_that_allows_nothing() {
         let c = parse("").unwrap();
         assert_eq!(c.listen.to_string(), "127.0.0.1:3128");
-        assert_eq!(c.ca_cert, Path::new("/etc/simp/ca.pem"));
+        assert_eq!(c.ca_cert, Path::new("/etc/skeep/ca.pem"));
         assert_eq!(c.policy.agent_count(), 0);
     }
 
@@ -693,7 +693,7 @@ mod tests {
             listen = "0.0.0.0:8080"
 
             [ca]
-            cert = "/var/lib/simp/ca.pem"
+            cert = "/var/lib/skeep/ca.pem"
             key = "keys/ca-key.pem"
 
             [upstream]
@@ -735,9 +735,9 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.listen.to_string(), "0.0.0.0:8080");
-        assert_eq!(c.ca_cert, Path::new("/var/lib/simp/ca.pem"));
-        assert_eq!(c.ca_key, Path::new("/etc/simp/keys/ca-key.pem"));
-        assert_eq!(c.extra_ca, [Path::new("/etc/simp/lan-ca.pem")]);
+        assert_eq!(c.ca_cert, Path::new("/var/lib/skeep/ca.pem"));
+        assert_eq!(c.ca_key, Path::new("/etc/skeep/keys/ca-key.pem"));
+        assert_eq!(c.extra_ca, [Path::new("/etc/skeep/lan-ca.pem")]);
         assert_eq!(c.policy.agent_count(), 1);
         assert_eq!(c.policy.rule_count(), 2);
         assert!(
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn secret_files_lose_their_trailing_newline() {
-        let dir = std::env::temp_dir().join(format!("simp-config-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skeep-config-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("key"), "from-file\r\n\n").unwrap();
         let c = Config::parse(
