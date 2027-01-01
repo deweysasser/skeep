@@ -173,7 +173,7 @@ pub struct Proxy {
     slots: Arc<Semaphore>,
     /// Name lookups run on a shared pool of threads and cannot be cancelled; this
     /// keeps slow ones from taking all of it.
-    lookups: Semaphore,
+    lookups: Arc<Semaphore>,
 }
 
 impl Proxy {
@@ -227,7 +227,7 @@ impl Proxy {
             ca: Arc::new(ca),
             roots: Arc::new(roots),
             slots: Arc::new(Semaphore::new(max_connections)),
-            lookups: Semaphore::new(MAX_LOOKUPS),
+            lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
         })
     }
 
@@ -387,15 +387,28 @@ impl Proxy {
         let addresses: Vec<IpAddr> = match host {
             Host::Ip(ip) => vec![*ip],
             Host::Name(name) => {
-                let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, async {
-                    let _turn = self.lookups.acquire().await;
-                    tokio::net::lookup_host((name.as_str(), port)).await
+                // The lookup runs on a thread that cannot be stopped, so its turn goes
+                // with it: giving up on waiting does not free the turn early.
+                let lookups = self.lookups.clone();
+                let target = (name.as_str().to_owned(), port);
+                let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, async move {
+                    let turn = lookups
+                        .acquire_owned()
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    tokio::task::spawn_blocking(move || {
+                        let _turn = turn;
+                        std::net::ToSocketAddrs::to_socket_addrs(&target)
+                            .map(Iterator::collect::<Vec<SocketAddr>>)
+                    })
+                    .await
+                    .map_err(std::io::Error::other)?
                 })
                 .await;
                 match lookup {
                     Ok(Ok(found)) => {
                         let mut addresses: Vec<IpAddr> = Vec::new();
-                        for ip in found.map(|a| a.ip()) {
+                        for ip in found.into_iter().map(|a| a.ip()) {
                             if !addresses.contains(&ip) && addresses.len() < MAX_ADDRESSES {
                                 addresses.push(ip);
                             }
@@ -1139,13 +1152,20 @@ fn judge(tunnel: &Tunnel) -> Result<Arc<Agent>, String> {
 /// A binding can be limited to some methods and paths, and the request was judged
 /// by the ones it really has.
 fn drop_overrides(headers: &mut HeaderMap) {
-    for name in [
+    const OVERRIDES: [&str; 5] = [
         "x-http-method-override",
         "x-http-method",
         "x-method-override",
         "x-original-url",
         "x-rewrite-url",
-    ] {
+    ];
+    // Some servers read `_` in a header name as `-`.
+    let found: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| OVERRIDES.contains(&name.as_str().replace('_', "-").as_str()))
+        .cloned()
+        .collect();
+    for name in found {
         headers.remove(name);
     }
 }

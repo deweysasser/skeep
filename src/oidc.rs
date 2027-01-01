@@ -171,7 +171,9 @@ impl Oidc {
     #[must_use]
     pub fn is_admin(&self, who: &Identity) -> bool {
         let named = |value: &str| self.settings.admins.iter().any(|a| a == value);
-        named(&who.subject)
+        // An entry with an `@` is an email address and is matched as one only: some
+        // providers let a person choose a subject that looks like someone's address.
+        (!who.subject.contains('@') && named(&who.subject))
             || who.email.as_deref().is_some_and(named)
             || self
                 .settings
@@ -214,8 +216,15 @@ impl Oidc {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending.retain(|_, p| p.made.elapsed() < LOGIN_TTL);
-        if pending.len() >= MAX_PENDING {
-            return Err("too many sign-ins are in progress; try again shortly".into());
+        // Starting a sign-in needs no credentials, so a full table must not keep
+        // everyone out: the oldest unfinished one gives way.
+        if pending.len() >= MAX_PENDING
+            && let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, p)| p.made)
+                .map(|(state, _)| state.clone())
+        {
+            pending.remove(&oldest);
         }
         pending.insert(
             state,
@@ -359,7 +368,11 @@ impl Oidc {
 #[must_use]
 pub fn is_local(url: &str) -> bool {
     url.strip_prefix("http://").is_some_and(|rest| {
-        let authority = rest.split(['/', '?']).next().unwrap_or_default();
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        // With user information the real host is what follows the `@`.
+        if authority.contains('@') {
+            return false;
+        }
         let host = authority
             .rsplit_once(':')
             .map_or(authority, |(host, _)| host);
@@ -793,6 +806,13 @@ mod tests {
         assert!(oidc(&[], Some("staff")).is_admin(&who(None)));
         assert!(!oidc(&[], Some("skeep-admins")).is_admin(&who(None)));
         assert!(!oidc(&[], None).is_admin(&who(Some("a@example.com"))));
+        // A subject that looks like an administrator's address is not that address.
+        let posing = Identity {
+            subject: "a@example.com".into(),
+            email: None,
+            groups: Vec::new(),
+        };
+        assert!(!oidc(&["a@example.com"], None).is_admin(&posing));
     }
 
     #[test]
@@ -802,6 +822,9 @@ mod tests {
             ("http://localhost/token", true),
             ("http://[::1]:9000/", true),
             ("http://localhost.evil.example.com/token", false),
+            ("http://localhost:x@evil.example.com/", false),
+            ("http://127.0.0.1:80@evil.example.com/", false),
+            ("http://localhost#@evil.example.com/", true),
             ("http://127.0.0.1.evil.example.com/", false),
             ("http://id.example.com/token", false),
             ("https://id.example.com/token", false),
