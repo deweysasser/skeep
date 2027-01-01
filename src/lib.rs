@@ -8,12 +8,14 @@ pub mod commands;
 pub mod config;
 pub mod io;
 pub mod logging;
+pub mod manage;
 pub mod net;
 pub mod policy;
 pub mod proxy;
 pub mod secret;
 pub mod signals;
 pub mod stats;
+pub mod store;
 
 use std::ffi::OsString;
 use std::io::Write;

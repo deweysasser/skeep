@@ -1,0 +1,39 @@
+:root {
+  color-scheme: light dark;
+  --line: #8884;
+  --accent: #2563eb;
+  --bad: #c2410c;
+  --good: #15803d;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, sans-serif; }
+header { display: flex; align-items: baseline; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); }
+header h1 { margin: 0; font-size: 1.2rem; }
+#status { flex: 1; opacity: .75; }
+main { padding: 1rem; max-width: 72rem; margin: 0 auto; }
+nav { display: flex; gap: .25rem; border-bottom: 1px solid var(--line); margin-bottom: 1rem; }
+nav button { border: 0; border-bottom: 2px solid transparent; background: none; padding: .5rem .9rem; border-radius: 0; }
+nav button.on { border-bottom-color: var(--accent); font-weight: 600; }
+table { border-collapse: collapse; width: 100%; margin-bottom: 1.2rem; }
+th, td { text-align: left; padding: .35rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; opacity: .75; }
+td.mono, code, pre { font-family: ui-monospace, monospace; font-size: 13px; }
+td.actions { white-space: nowrap; text-align: right; }
+button, input, select { font: inherit; padding: .3rem .6rem; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: inherit; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.danger:hover { border-color: var(--bad); color: var(--bad); }
+form.add { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: .6rem; padding: .8rem; border: 1px solid var(--line); border-radius: 6px; align-items: end; }
+form.add h3 { grid-column: 1 / -1; margin: 0; font-size: 1rem; }
+form.add label { display: grid; gap: .2rem; font-size: 12px; opacity: .9; }
+form.add label.check { display: flex; gap: .4rem; align-items: center; font-size: 14px; }
+form.add .wide { grid-column: 1 / -1; }
+.checks { display: flex; flex-wrap: wrap; gap: .3rem .9rem; }
+.checks label { display: flex; gap: .3rem; align-items: center; font-size: 14px; }
+.error { color: var(--bad); min-height: 1.2em; margin: .3rem 0; }
+.deny { color: var(--bad); }
+.allow, .intercept, .request { color: var(--good); }
+.muted { opacity: .6; }
+#once { border: 1px solid var(--good); border-radius: 6px; padding: .8rem; margin-bottom: 1rem; }
+#once pre { white-space: pre-wrap; word-break: break-all; margin: .4rem 0; }
+#login-form { max-width: 30rem; display: grid; gap: .6rem; }

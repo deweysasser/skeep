@@ -4,8 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, configured from one TOML file. There is no
-store, management API, UI, user model or OIDC yet. `README.md` lists what works and what does not.
+Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, configured from one TOML file. A first cut
+of steps 2 and 3 is built: with `[store]` in the configuration, agents, secrets and rules live in SQLite and are
+managed through an HTTP API, CLI commands and a web UI. It has one administrator (one API token); there is no user
+model or OIDC yet. `README.md` lists what works and what does not.
 
 Rust, started from the `deweysasser/rust-program` template (git remote `template`). Keep the template's behaviour (CLI
 and logging flags, metrics, Makefile targets, CI, image, release process); adding to it is fine, changing or removing
@@ -46,7 +48,14 @@ The proxy is layered so that every decision is a pure function that can be teste
 - **`policy.rs`**: `Policy`, an immutable snapshot. `Policy::decide(agent, host, addr, port)` gives deny, passthrough or
   intercept; `Agent::injections(host, port, method, path)` gives the secrets for one request. `Policy::new` refuses two
   bindings that could write the same header on the same request.
-- **`config.rs`**: TOML to `Policy`. Errors name the field and never quote a value.
+- **`config.rs`**: TOML to `Policy`. Errors name the field and never quote a value. `build_policy` is the one set of
+  checks, used for the file and for the store.
+- **`store.rs`**: SQLite. Every change is one transaction that ends by building the whole policy; an invalid result
+  rolls back. Secret values are sealed (AES-256-GCM, key derived from `master.key`, the secret's name as associated
+  data) and leave the store only inside a `Policy`.
+- **`manage.rs`**: the management API (`/api/v1/`, bearer token, no cookies) and the static UI in `src/ui/`. After a
+  change commits it calls `Shared::set_policy` while still holding the store lock.
+- **`commands/admin.rs`**: `status`, `agent`, `secret`, `rule`, `log`, `audit`. They are API clients and nothing more.
 - **`ca.rs`**: loads or creates the CA, mints leaf certificates, caches a `rustls::ServerConfig` per host and protocol.
 - **`proxy.rs`**: the listener. `request` authenticates, then `connect` (or `plain_http`) calls `open`, which resolves
   once, judges each address and connects to the first allowed one. Passthrough is `copy_bidirectional`. `intercept`
@@ -61,6 +70,11 @@ Things that are easy to get wrong here:
 - `forward` must refuse (`421`) before looking up injections when `Host`/`:authority` differs from the `CONNECT` target.
 - Nothing may be forwarded when a step fails. There is no "send it without the secret" path.
 - Before authentication the proxy parses headers and nothing else: no DNS, no target parsing.
+- The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first.
+- The UI has no private endpoints and puts server data on the page as text only (`textContent`, never markup). The
+  page's CSP allows no inline script.
+- A secret value never goes into an API answer, the audit log or the activity list. A CLI never takes one as an
+  argument.
 
 ## Testing
 
@@ -68,7 +82,9 @@ Things that are easy to get wrong here:
   a rule changes.
 - `tests/proxy.rs` runs the whole program in-process (`Simp::start`), a real TLS upstream (`Upstream::start`) and
   reqwest as the agent. It uses a canary secret and asserts that neither it nor the agent token appears in the logs.
-  New behaviour in `proxy.rs` needs a test here.
+  New behaviour in `proxy.rs` needs a test here. `the_api_manages_agents_and_secrets_while_the_proxy_runs` covers
+  managed mode end to end.
+- `local/` (ignored by git) holds a managed-mode instance for trying things by hand: `cd local && ../target/release/simp`.
 - `tests/app.rs`, `binary.rs`, `stats.rs`, `logging.rs` are the template's, adapted to the `check` and `token` commands.
 
 `wiki/Design.md` is the source of truth for intent. Read it before proposing architecture, and update it when a design

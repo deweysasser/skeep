@@ -410,6 +410,8 @@ Where speed and safety conflict, safety wins, and the conflict is written down.
 
 1. Proxy with agent tokens, static configuration file, passthrough and intercept, header injection from local
    secrets. No UI. This proves the data plane. **Built**; the README lists what it leaves out.
+   A first cut of steps 2 and 3 exists for a single administrator: store, API, CLI and UI, without users, OIDC or
+   further API tokens. The first API token is written to a file in the store directory (open decision 6).
 2. Store, the complete API, API tokens, OIDC login, the admin/user/agent grant model, dynamic agent creation, audit
    log. SIMP is usable from scripts at the end of this step.
 3. Web UI, built only on the API from step 2.

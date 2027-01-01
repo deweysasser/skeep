@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::commands::admin::{AgentArgs, AuditArgs, LogArgs, RuleArgs, SecretArgs, StatusArgs};
 use crate::commands::check::CheckArgs;
 use crate::commands::serve::ServeArgs;
 use crate::commands::token::TokenArgs;
@@ -40,8 +41,20 @@ pub enum Command {
     Serve(ServeArgs),
     /// Check the configuration file.
     Check(CheckArgs),
-    /// Make a token for an agent.
+    /// Make a token for an agent defined in the configuration file.
     Token(TokenArgs),
+    /// Show what the running proxy is and holds.
+    Status(StatusArgs),
+    /// Manage agents through the API.
+    Agent(AgentArgs),
+    /// Manage secrets through the API.
+    Secret(SecretArgs),
+    /// Manage network rules through the API.
+    Rule(RuleArgs),
+    /// Show what the proxy has just done.
+    Log(LogArgs),
+    /// Show management changes.
+    Audit(AuditArgs),
 }
 
 impl Cli {
@@ -52,6 +65,12 @@ impl Cli {
             Some(Command::Serve(args)) => args,
             Some(Command::Check(args)) => args,
             Some(Command::Token(args)) => args,
+            Some(Command::Status(args)) => args,
+            Some(Command::Agent(args)) => args,
+            Some(Command::Secret(args)) => args,
+            Some(Command::Rule(args)) => args,
+            Some(Command::Log(args)) => args,
+            Some(Command::Audit(args)) => args,
             None => &self.default,
         }
     }

@@ -72,10 +72,91 @@ const HOP_BY_HOP: &[&str] = &[
 /// open tunnels and not only connections still exchanging headers.
 type Slot = Arc<OwnedSemaphorePermit>;
 
+/// How many recent events are kept for the management API to show.
+const ACTIVITY_LIMIT: usize = 500;
+
+/// The part of the proxy that changes while it runs, shared with the management API:
+/// the current policy, and a short memory of what the proxy has just done.
+#[derive(Debug, Default)]
+pub struct Shared {
+    policy: std::sync::RwLock<Arc<Policy>>,
+    activity: std::sync::Mutex<std::collections::VecDeque<Event>>,
+}
+
+/// One thing the proxy did, for display. It never holds a secret or a query string.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Event {
+    pub time: String,
+    pub agent: String,
+    pub host: String,
+    pub port: u16,
+    /// `deny`, `passthrough`, `intercept` (a tunnel opened), `request` or `plain`.
+    pub decision: &'static str,
+    pub detail: String,
+}
+
+impl Shared {
+    /// The policy in force now.
+    #[must_use]
+    pub fn policy(&self) -> Arc<Policy> {
+        self.policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the policy. Every decision made after this returns uses the new one,
+    /// including the next request on a tunnel that is already open.
+    pub fn set_policy(&self, policy: Policy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
+    }
+
+    /// The most recent events, newest first.
+    #[must_use]
+    pub fn activity(&self, limit: usize) -> Vec<Event> {
+        let events = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        events.iter().rev().take(limit).cloned().collect()
+    }
+
+    fn record(
+        &self,
+        agent: &Agent,
+        host: &Host,
+        port: u16,
+        decision: &'static str,
+        detail: String,
+    ) {
+        let event = Event {
+            time: jiff::Timestamp::now().to_string(),
+            agent: agent.name.clone(),
+            host: host.to_string(),
+            port,
+            decision,
+            detail,
+        };
+        let mut events = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if events.len() == ACTIVITY_LIMIT {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+}
+
 /// The proxy: a policy, a certificate authority, and the trust used for upstream TLS.
 #[derive(Debug)]
 pub struct Proxy {
-    policy: Arc<Policy>,
+    shared: Arc<Shared>,
+    /// The management listener, which the proxy never connects to.
+    manage: Option<SocketAddr>,
     ca: Arc<Authority>,
     roots: Arc<rustls::RootCertStore>,
     slots: Arc<Semaphore>,
@@ -123,10 +204,40 @@ impl Proxy {
             "Loaded upstream trust roots"
         );
         Ok(Self {
-            policy: Arc::new(policy),
+            shared: Arc::new(Shared {
+                policy: std::sync::RwLock::new(Arc::new(policy)),
+                activity: std::sync::Mutex::default(),
+            }),
+            manage: None,
             ca: Arc::new(ca),
             roots: Arc::new(roots),
             slots: Arc::new(Semaphore::new(max_connections)),
+        })
+    }
+
+    /// The state the management API reads and changes.
+    #[must_use]
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    /// The certificate agents must trust, as PEM.
+    #[must_use]
+    pub fn ca_pem(&self) -> String {
+        self.ca.cert_pem().to_string()
+    }
+
+    /// Names the management listener, so that no agent can be proxied to it.
+    pub fn refuse_management(&mut self, listener: SocketAddr) {
+        self.manage = Some(listener);
+    }
+
+    /// Whether `ip:port` is the management listener. One bound to every interface is
+    /// at every address this machine has, public ones included, and those are not
+    /// known here; so its port is refused at every address.
+    fn is_management(&self, ip: IpAddr, port: u16) -> bool {
+        self.manage.is_some_and(|m| {
+            m.port() == port && (m.ip().is_unspecified() || canonical(m.ip()) == canonical(ip))
         })
     }
 
@@ -232,7 +343,7 @@ impl Proxy {
         let split = decoded.expose().iter().position(|b| *b == b':')?;
         let name = std::str::from_utf8(&decoded.expose()[..split]).ok()?;
         let token = Secret::new(decoded.expose()[split + 1..].to_vec());
-        self.policy.authenticate(name, &token)
+        self.shared.policy().authenticate(name, &token)
     }
 
     /// Resolves the target, judges each address, and connects to the first allowed one.
@@ -253,7 +364,7 @@ impl Proxy {
                 match lookup {
                     Ok(Ok(found)) => {
                         let mut addresses: Vec<IpAddr> = Vec::new();
-                        for ip in found.map(|a| canonical(a.ip())) {
+                        for ip in found.map(|a| a.ip()) {
                             if !addresses.contains(&ip) && addresses.len() < MAX_ADDRESSES {
                                 addresses.push(ip);
                             }
@@ -265,7 +376,7 @@ impl Proxy {
             }
         };
         if addresses.is_empty() {
-            Self::log_refusal(agent, host, None, port, "the name does not resolve");
+            self.log_refusal(agent, host, None, port, "the name does not resolve");
             return Err(text(
                 StatusCode::BAD_GATEWAY,
                 format!("simp: {host} does not resolve\n"),
@@ -276,8 +387,17 @@ impl Proxy {
         // resolved a second time.
         let mut denial = None;
         let mut failure = None;
+        let policy = self.shared.policy();
         for ip in addresses {
-            let decision = self.policy.decide(agent, host, ip, port);
+            // 0.0.0.0 and :: are not destinations; connecting to one reaches this
+            // machine itself, whatever a rule says about the range it sits in.
+            let decision = if canonical(ip).is_unspecified() {
+                Decision::Deny("the unspecified address is not a destination".into())
+            } else if self.is_management(ip, port) {
+                Decision::Deny("that is this proxy's management listener".into())
+            } else {
+                policy.decide(agent, host, ip, port)
+            };
             if let Decision::Deny(reason) = decision {
                 denial.get_or_insert((ip, reason));
                 continue;
@@ -302,14 +422,16 @@ impl Proxy {
             ));
         }
         let (ip, reason) = denial.unwrap_or((IpAddr::from([0, 0, 0, 0]), "denied".into()));
-        Self::log_refusal(agent, host, Some(ip), port, &reason);
+        self.log_refusal(agent, host, Some(ip), port, &reason);
         Err(text(
             StatusCode::FORBIDDEN,
             format!("simp: {host}:{port} denied: {reason}\n"),
         ))
     }
 
-    fn log_refusal(agent: &Agent, host: &Host, ip: Option<IpAddr>, port: u16, reason: &str) {
+    fn log_refusal(&self, agent: &Agent, host: &Host, ip: Option<IpAddr>, port: u16, reason: &str) {
+        self.shared
+            .record(agent, host, port, "deny", reason.to_string());
         stats::count("requests", 1, &[("decision", "deny")]);
         tracing::info!(
             agent = %agent.name,
@@ -366,7 +488,19 @@ impl Proxy {
                 port,
                 ip,
                 slot,
+                shared: self.shared.clone(),
             };
+            tunnel.shared.record(
+                &tunnel.agent,
+                &tunnel.host,
+                port,
+                if intercept {
+                    "intercept"
+                } else {
+                    "passthrough"
+                },
+                format!("connected to {ip} ({reason})"),
+            );
             tracing::info!(
                 agent = %tunnel.agent.name, host = %tunnel.host, address = %ip, port,
                 decision, reason, "Connected"
@@ -615,6 +749,7 @@ struct Tunnel {
     ip: IpAddr,
     /// Held for as long as the tunnel, or a connection upgraded inside it, is open.
     slot: Slot,
+    shared: Arc<Shared>,
 }
 
 /// The upstream side of an intercepted tunnel. It belongs to one agent's tunnel and
@@ -697,6 +832,78 @@ impl Link {
     }
 }
 
+/// Counts, logs and remembers one forwarded request.
+#[allow(clippy::too_many_arguments)]
+fn report(
+    tunnel: &Tunnel,
+    agent: &Agent,
+    method: &Method,
+    path: &str,
+    status: u16,
+    secrets: &str,
+    error: Option<&str>,
+    started: Instant,
+) {
+    let result = if error.is_none() {
+        "forwarded"
+    } else {
+        "failed"
+    };
+    stats::count("intercepted", 1, &[("result", result)]);
+    tracing::info!(
+        agent = %agent.name, host = %tunnel.host, address = %tunnel.ip, port = tunnel.port,
+        decision = "intercept", method = %method, path, status, secrets,
+        error,
+        seconds = started.elapsed().as_secs_f64(),
+        "Forwarded"
+    );
+    // The path comes from the agent: keep what is remembered of it short.
+    let shown: String = path.chars().take(200).collect();
+    let with = if secrets.is_empty() {
+        String::new()
+    } else {
+        format!(" with {secrets}")
+    };
+    tunnel.shared.record(
+        agent,
+        &tunnel.host,
+        tunnel.port,
+        "request",
+        format!("{method} {shown} -> {status}{with}"),
+    );
+}
+
+/// The tunnel's agent as the policy in force now has it.
+///
+/// The tunnel was approved when it opened; the policy may have changed since. Each
+/// request is judged again, so a deleted agent, a replaced token or a withdrawn
+/// secret takes effect on the next request.
+fn still_allowed(tunnel: &Tunnel) -> Result<Arc<Agent>, Response<Body>> {
+    let policy = tunnel.shared.policy();
+    let current = policy
+        .agent(&tunnel.agent.name)
+        .filter(|a| a.token == tunnel.agent.token);
+    let reason = match current {
+        None => "the agent is no longer valid".to_string(),
+        Some(agent) => match policy.decide(&agent, &tunnel.host, tunnel.ip, tunnel.port) {
+            Decision::Deny(reason) => reason,
+            _ => return Ok(agent),
+        },
+    };
+    stats::count("intercepted", 1, &[("result", "refused")]);
+    tunnel.shared.record(
+        &tunnel.agent,
+        &tunnel.host,
+        tunnel.port,
+        "deny",
+        reason.clone(),
+    );
+    Err(text(
+        StatusCode::FORBIDDEN,
+        format!("simp: {}:{} denied: {reason}\n", tunnel.host, tunnel.port),
+    ))
+}
+
 /// Handles one request inside an intercepted tunnel.
 async fn forward(
     mut req: Request<Incoming>,
@@ -707,7 +914,12 @@ async fn forward(
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let agent = &tunnel.agent;
+
+    let agent = match still_allowed(tunnel) {
+        Ok(agent) => agent,
+        Err(refusal) => return refusal,
+    };
+    let agent = &agent;
 
     // The request must be for the host the tunnel was opened to. Otherwise a secret
     // bound to one site could be delivered to another site at the same address.
@@ -773,24 +985,9 @@ async fn forward(
 
     let result = link.send(Request::from_parts(parts, body)).await;
     let status = result.as_ref().map_or(502, |r| r.status().as_u16());
-    stats::count(
-        "intercepted",
-        1,
-        &[(
-            "result",
-            if result.is_ok() {
-                "forwarded"
-            } else {
-                "failed"
-            },
-        )],
-    );
-    tracing::info!(
-        agent = %agent.name, host = %tunnel.host, address = %tunnel.ip, port = tunnel.port,
-        decision = "intercept", method = %method, path, status, secrets,
-        error = result.as_ref().err(),
-        seconds = started.elapsed().as_secs_f64(),
-        "Forwarded"
+    let error = result.as_ref().err().map(String::as_str);
+    report(
+        tunnel, agent, &method, &path, status, &secrets, error, started,
     );
 
     let mut response = match result {

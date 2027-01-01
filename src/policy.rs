@@ -138,6 +138,12 @@ impl Policy {
         }
     }
 
+    /// The agent called `name`, as this snapshot has it.
+    #[must_use]
+    pub fn agent(&self, name: &str) -> Option<Arc<Agent>> {
+        self.agents.get(name).cloned()
+    }
+
     #[must_use]
     pub fn agent_count(&self) -> usize {
         self.agents.len()

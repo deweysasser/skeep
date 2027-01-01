@@ -9,7 +9,8 @@ Design and specification are in [wiki/Design.md](wiki/Design.md) and [wiki/Spec.
 
 ## Status
 
-Step 1 of the build order in the specification: the proxy itself, configured from one file.
+Step 1 of the build order in the specification is built: the proxy itself. A first cut of steps 2 and 3 is built
+too: a store, a management API, command-line management and a web UI, for a single administrator.
 
 Working:
 
@@ -21,8 +22,13 @@ Working:
 - **Deny** for everything else. Private addresses are never reached by `all_access`, only by a rule or a secret.
 - Plain `http://` requests are forwarded when the destination is approved, and never carry a secret.
 
-Not built yet: the management API and UI, users and OIDC, the encrypted store, 1Password and OAuth sources, injection
-other than by header, the server-name check on passthrough connections, per-agent connection limits and idle
+- **Managed mode** (`[store]` in the configuration): agents, secrets and rules live in SQLite with secret values
+  sealed under a master key, and are changed while the proxy runs through the API, the `simp agent`, `secret` and
+  `rule` commands, or the UI. A change takes effect on the next request. See "Managed mode" below.
+
+Not built yet: users, OIDC login and the admin/user grant model (there is one API token with every right), API
+tokens beyond the first, agent expiry, an OpenAPI document, 1Password and OAuth sources, injection other than by
+header, the server-name check on passthrough connections, per-agent connection limits and idle
 timeouts. WebSocket upgrade through an intercepted connection is written but has no test.
 
 ## Try it
@@ -67,6 +73,43 @@ Inside an intercepted connection, a request must name the host the connection wa
 secret is written only into requests that match one of its bindings. Whatever the agent put in that header is
 replaced. If the upstream certificate does not verify, the request is not sent.
 
+## Managed mode
+
+```toml
+[proxy]
+listen = "127.0.0.1:3128"
+
+[store]
+dir = "data"                  # simp.db, master.key and admin-token; created on first start, owner-only
+
+[manage]
+listen = "127.0.0.1:3129"     # the API and the UI
+```
+
+With `[store]`, the file defines no secrets, agents or rules. The first start writes an API token to
+`data/admin-token`. The UI is at the `[manage]` address and asks for that token. The commands read it from
+`--token-file` (default `data/admin-token`) or `SIMP_API_TOKEN`, and reach the API at `--api` or `SIMP_API`:
+
+```bash
+simp status
+printf %s "$KEY" | simp secret set github --host api.github.com --header Authorization --format 'Bearer {secret}'
+simp agent add claude --all-access --secret github     # prints the agent's token, once
+simp agent set claude --no-secrets                     # takes effect on the agent's next request
+simp agent token claude                                # replaces the token
+simp rule add allow 10.0.0.5 --port 443 --agent claude
+simp rule add deny '*.example.com'
+simp log                                               # what the proxy has just done
+simp audit                                             # management changes
+```
+
+Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, `agents`, `rules`, `activity`,
+`audit`) with `Authorization: Bearer <token>`; the UI uses nothing else. No answer contains a secret value. An agent
+token appears once, in the answer that creates or replaces it. Back up `data/` whole: a database without its
+`master.key` cannot be opened.
+
+Passed-through connections that are already open are not closed when an agent is deleted; intercepted ones are
+refused at their next request.
+
 ## What it does not protect against
 
 - An agent can do anything its secrets allow at the hosts they are bound to. Narrow the credential at the provider.
@@ -75,7 +118,8 @@ replaced. If the upstream certificate does not verify, the request is not sent.
 - A rule on a host name judges the name the agent asked for. An agent with "all access" can reach the same server
   by its address, and a passed-through connection is not inspected, so its TLS server name is not checked. To block
   a destination for certain, write the `deny` rule with `cidr`.
-- Anyone who can read the configuration file has the secrets in it.
+- Anyone who can read the configuration file has the secrets in it. In managed mode, anyone who can read the store
+  directory has the master key, and with the API token can grant any secret to an agent of their own.
 - Simp controls only the traffic sent through it. The agent's network must have no other way out.
 
 ## Development

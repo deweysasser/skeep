@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>simp</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <h1>simp</h1>
+  <span id="status"></span>
+  <button id="signout" hidden>Forget token</button>
+</header>
+
+<main id="login" hidden>
+  <form id="login-form">
+    <h2>API token</h2>
+    <p>Paste an API token. The first one is in the <code>admin-token</code> file in the store directory.
+       It is kept for this browser tab only.</p>
+    <input id="login-token" type="password" autocomplete="off" required>
+    <button>Use token</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</main>
+
+<main id="app" hidden>
+  <nav id="tabs"></nav>
+  <p id="message" class="error"></p>
+  <div id="once" hidden></div>
+  <section id="view"></section>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

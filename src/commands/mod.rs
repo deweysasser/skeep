@@ -1,5 +1,6 @@
 //! Commands. Each implements [`Run`].
 
+pub mod admin;
 pub mod check;
 pub mod serve;
 pub mod token;

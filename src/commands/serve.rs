@@ -10,7 +10,9 @@ use tokio::net::TcpListener;
 use super::{Context, Run, RunFuture};
 use crate::ca::Authority;
 use crate::config::Config;
+use crate::manage::Manage;
 use crate::proxy::Proxy;
+use crate::store::Store;
 
 /// Runs the proxy until interrupted.
 #[derive(Debug, Clone, Args)]
@@ -24,24 +26,56 @@ impl ServeArgs {
     async fn serve(&self, ctx: &Context) -> anyhow::Result<()> {
         let config = Config::load(&self.config)?;
         let ca = Authority::load_or_create(&config.ca_cert, &config.ca_key)?;
-        let (agents, rules) = (config.policy.agent_count(), config.policy.rule_count());
-        let proxy = Arc::new(Proxy::new(
-            config.policy,
-            ca,
-            &config.extra_ca,
-            config.max_connections,
-        )?);
+
+        // With a store, the policy is what the store holds, and the API changes it.
+        let store = config
+            .store
+            .as_ref()
+            .map(|c| Store::open(&c.dir).map(|store| (store, c.listen)))
+            .transpose()?;
+        let policy = match &store {
+            Some((store, _)) => store
+                .policy()
+                .context("the store holds an invalid policy")?,
+            None => config.policy,
+        };
+        let (agents, rules) = (policy.agent_count(), policy.rule_count());
+        let mut proxy = Proxy::new(policy, ca, &config.extra_ca, config.max_connections)?;
+
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("cannot listen on {}", config.listen))?;
+        let address = listener.local_addr()?;
+
+        let manage = match store {
+            Some((store, listen)) => {
+                let listener = TcpListener::bind(listen)
+                    .await
+                    .with_context(|| format!("cannot listen on {listen}"))?;
+                let manage_address = listener.local_addr()?;
+                proxy.refuse_management(manage_address);
+                tracing::info!(
+                    address = %manage_address,
+                    token_file = %store.admin_token_path().display(),
+                    "Managing"
+                );
+                let manage = Arc::new(Manage::new(store, proxy.shared(), address, proxy.ca_pem()));
+                Some(tokio::spawn(manage.serve(listener, ctx.cancel.clone())))
+            }
+            None => None,
+        };
+
         tracing::info!(
-            address = %listener.local_addr()?,
+            address = %address,
             ca = %config.ca_cert.display(),
             agents,
             rules,
             "Listening"
         );
-        proxy.serve(listener, ctx.cancel.clone()).await;
+        Arc::new(proxy).serve(listener, ctx.cancel.clone()).await;
+        if let Some(manage) = manage {
+            let _ = manage.await;
+        }
         tracing::info!("Stopped");
         Ok(())
     }

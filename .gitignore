@@ -4,3 +4,4 @@ CHANGELOG.md
 .idea
 .vscode
 .env*
+/local

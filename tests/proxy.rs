@@ -592,3 +592,214 @@ async fn plain_http_is_forwarded_when_allowed_and_carries_no_secret() {
     let refused = simp.client("nothing", &simp.ca_pem()).build().unwrap();
     assert_eq!(refused.get(&url).send().await.unwrap().status(), 403);
 }
+
+/// Sends one request to the management API and returns the status and the JSON answer.
+async fn manage(
+    base: &str,
+    token: Option<&str>,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut request = client.request(method, format!("{base}/api/v1/{path}"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request.body(body.to_string());
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let upstream = Upstream::start(true).await;
+    let ca = std::env::temp_dir().join(format!(
+        "simp-test-api-upstream-ca-{}.pem",
+        std::process::id()
+    ));
+    std::fs::write(&ca, &upstream.ca_pem).unwrap();
+    let simp = Simp::start(
+        "api",
+        &format!(
+            "[upstream]\nextra_ca = [\"{}\"]\n[store]\ndir = \"data\"\n[manage]\nlisten = \"127.0.0.1:0\"\n",
+            ca.display()
+        ),
+    );
+    let manage_addr: SocketAddr = simp
+        .logs()
+        .lines()
+        .find_map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            (event["message"] == "Managing")
+                .then(|| event["address"].as_str().unwrap().parse().unwrap())
+        })
+        .expect("the management listener is logged");
+    let base = format!("http://{manage_addr}");
+    let admin_token = std::fs::read_to_string(simp.dir.join("data/admin-token")).unwrap();
+    let admin = Some(admin_token.as_str());
+    let port = upstream.port();
+
+    // Nothing without a token, and nothing with a wrong one.
+    assert_eq!(
+        manage(&base, None, Method::GET, "agents", None).await.0,
+        401
+    );
+    assert_eq!(
+        manage(&base, Some("simp_wrong"), Method::GET, "agents", None)
+            .await
+            .0,
+        401
+    );
+
+    let binding = json!({ "host": "localhost", "port": port, "header": "x-api-key" });
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "secrets/api-key",
+        Some(json!({ "value": CANARY, "bindings": [binding] })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, made) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents",
+        Some(json!({ "name": "bot", "secrets": ["api-key"] })),
+    )
+    .await;
+    assert_eq!(status, 201, "{made}");
+    let token = made["token"].as_str().unwrap().to_string();
+
+    // The value never comes back.
+    for path in ["secrets", "agents", "audit", "status"] {
+        let (status, answer) = manage(&base, admin, Method::GET, path, None).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(!answer.to_string().contains(CANARY), "{path}: {answer}");
+        assert!(!answer.to_string().contains(&token), "{path}: {answer}");
+    }
+
+    // An invalid change is refused whole.
+    let (status, answer) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents",
+        Some(json!({ "name": "ghost", "secrets": ["no-such-secret"] })),
+    )
+    .await;
+    assert_eq!(status, 400, "{answer}");
+    let (_, agents) = manage(&base, admin, Method::GET, "agents", None).await;
+    assert_eq!(agents.as_array().unwrap().len(), 1);
+
+    let agent = |token: &str| {
+        let proxy = reqwest::Proxy::all(format!("http://{}", simp.addr))
+            .unwrap()
+            .basic_auth("bot", token);
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .tls_certs_only([reqwest::Certificate::from_pem(simp.ca_pem().as_bytes()).unwrap()])
+            .timeout(Duration::from_secs(10))
+            .http1_only()
+            .build()
+            .unwrap()
+    };
+    let url = format!("https://localhost:{port}/v1/models");
+    let client = agent(&token);
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json(response).await["headers"]["x-api-key"], CANARY);
+
+    // Withdrawing the secret takes effect on the next request, on the open tunnel too.
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot",
+        Some(json!({ "secrets": [] })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let hits = upstream.hits();
+    let refused = client.get(&url).send().await;
+    assert!(
+        refused.map_or(true, |r| r.status() == 403),
+        "the request must not go through"
+    );
+    assert_eq!(
+        upstream.hits(),
+        hits,
+        "nothing may reach the upstream server"
+    );
+
+    // A new token replaces the old one.
+    manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot",
+        Some(json!({ "secrets": ["api-key"] })),
+    )
+    .await;
+    let (status, rotated) = manage(&base, admin, Method::POST, "agents/bot/token", None).await;
+    assert_eq!(status, 200);
+    let new_token = rotated["token"].as_str().unwrap().to_string();
+    assert!(
+        agent(&token).get(&url).send().await.is_err(),
+        "the old token is dead"
+    );
+    let response = agent(&new_token).get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    // No rule opens the management listener to an agent.
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "rules",
+        Some(json!({ "action": "allow", "cidr": "127.0.0.0/8" })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    manage(
+        &base,
+        admin,
+        Method::POST,
+        "rules",
+        Some(json!({ "action": "allow", "cidr": "0.0.0.0/0" })),
+    )
+    .await;
+    for target in [
+        manage_addr.to_string(),
+        format!("0.0.0.0:{}", manage_addr.port()),
+        format!("[::]:{}", manage_addr.port()),
+        format!("[::ffff:127.0.0.1]:{}", manage_addr.port()),
+    ] {
+        let head = simp.connect(&target, Some(("bot", &new_token))).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{target}: {head}");
+    }
+
+    let (_, activity) = manage(&base, admin, Method::GET, "activity", None).await;
+    assert!(activity.to_string().contains("with api-key"), "{activity}");
+
+    let logs = simp.logs();
+    for secret in [
+        CANARY,
+        token.as_str(),
+        new_token.as_str(),
+        admin_token.as_str(),
+    ] {
+        assert!(!logs.contains(secret), "a secret reached the log");
+    }
+    let _ = std::fs::remove_file(ca);
+}

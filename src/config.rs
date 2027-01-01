@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail};
 use http::Method;
 use http::header::HeaderName;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::net::{Cidr, HostPattern};
@@ -50,6 +50,18 @@ pub struct Config {
     /// Extra certificate authorities trusted for upstream servers, as PEM files.
     pub extra_ca: Vec<PathBuf>,
     pub policy: Policy,
+    /// Set when agents, secrets and rules live in a store and are managed through
+    /// the API. The file then defines none of them.
+    pub store: Option<StoreConfig>,
+}
+
+/// Where the store is and where its API listens.
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    /// Directory holding the database, the master key and the first API token.
+    pub dir: PathBuf,
+    /// Address of the management API and UI.
+    pub listen: SocketAddr,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +73,8 @@ struct RawConfig {
     ca: RawCa,
     #[serde(default)]
     upstream: RawUpstream,
+    store: Option<RawStore>,
+    manage: Option<RawManage>,
     #[serde(default, rename = "secret")]
     secrets: Vec<RawSecret>,
     #[serde(default, rename = "agent")]
@@ -101,35 +115,51 @@ impl Default for RawCa {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStore {
+    dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManage {
+    listen: SocketAddr,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct RawUpstream {
     extra_ca: Vec<PathBuf>,
 }
 
+/// A secret as written: in the file, or by the store from its own records.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawSecret {
-    name: String,
+pub struct RawSecret {
+    pub name: String,
     /// Exactly one of `value`, `file` and `env` says where the value comes from.
-    value: Option<Secret>,
-    file: Option<PathBuf>,
-    env: Option<String>,
+    pub value: Option<Secret>,
+    pub file: Option<PathBuf>,
+    pub env: Option<String>,
     #[serde(default, rename = "binding")]
-    bindings: Vec<RawBinding>,
+    pub bindings: Vec<RawBinding>,
 }
 
-#[derive(Deserialize)]
+/// A binding as written. Also its form in the API and in the store.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawBinding {
-    host: String,
+pub struct RawBinding {
+    pub host: String,
     #[serde(default = "default_port")]
-    port: u16,
-    path: Option<String>,
-    methods: Option<Vec<String>>,
-    header: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
+    pub header: String,
     #[serde(default = "default_format")]
-    format: String,
+    pub format: String,
 }
 
 fn default_port() -> u16 {
@@ -140,30 +170,36 @@ fn default_format() -> String {
     PLACEHOLDER.into()
 }
 
+/// An agent as written.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAgent {
-    name: String,
-    token_sha256: String,
+pub struct RawAgent {
+    pub name: String,
+    pub token_sha256: String,
     #[serde(default)]
-    all_access: bool,
+    pub all_access: bool,
     #[serde(default)]
-    secrets: Vec<String>,
+    pub secrets: Vec<String>,
 }
 
-#[derive(Deserialize)]
+/// A network rule as written. Also its form in the API and in the store.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawRule {
-    action: RawAction,
-    host: Option<String>,
-    cidr: Option<String>,
-    ports: Option<Vec<u16>>,
-    agents: Option<Vec<String>>,
+pub struct RawRule {
+    pub action: RawAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<u16>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum RawAction {
+pub enum RawAction {
     Allow,
     Deny,
 }
@@ -216,8 +252,51 @@ impl Config {
             bail!("proxy.max_connections must be at least 1");
         }
 
+        let store = match (raw.store, raw.manage) {
+            (Some(store), manage) => {
+                if !(raw.secrets.is_empty() && raw.agents.is_empty() && raw.rules.is_empty()) {
+                    bail!(
+                        "with [store], secrets, agents and rules are kept in the store; \
+                         remove them from this file and add them through the API"
+                    );
+                }
+                Some(StoreConfig {
+                    dir: base.join(store.dir),
+                    listen: manage.map_or(SocketAddr::from(([127, 0, 0, 1], 3129)), |m| m.listen),
+                })
+            }
+            (None, Some(_)) => bail!("[manage] needs [store]: the API manages what is stored"),
+            (None, None) => None,
+        };
+
+        Ok(Self {
+            listen: raw.proxy.listen,
+            max_connections: raw.proxy.max_connections,
+            ca_cert: base.join(raw.ca.cert),
+            ca_key: base.join(raw.ca.key),
+            extra_ca: raw.upstream.extra_ca.iter().map(|p| base.join(p)).collect(),
+            policy: build_policy(raw.secrets, raw.agents, raw.rules, base, env)?,
+            store,
+        })
+    }
+}
+
+/// Checks secrets, agents and rules as a whole and builds the policy they describe.
+///
+/// # Errors
+///
+/// Fails, naming the item at fault and never quoting a secret value, when any of
+/// them is invalid or they contradict each other.
+pub fn build_policy(
+    raw_secrets: Vec<RawSecret>,
+    raw_agents: Vec<RawAgent>,
+    raw_rules: Vec<RawRule>,
+    base: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<Policy> {
+    {
         let mut secrets: HashMap<String, Arc<SecretDef>> = HashMap::new();
-        for raw_secret in raw.secrets {
+        for raw_secret in raw_secrets {
             let name = raw_secret.name.clone();
             let secret =
                 load_secret(raw_secret, base, env).with_context(|| format!("secret {name:?}"))?;
@@ -227,7 +306,7 @@ impl Config {
         }
 
         let mut agents = Vec::new();
-        for raw_agent in raw.agents {
+        for raw_agent in raw_agents {
             let name = raw_agent.name.clone();
             agents
                 .push(load_agent(raw_agent, &secrets).with_context(|| format!("agent {name:?}"))?);
@@ -235,20 +314,13 @@ impl Config {
         let agent_names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
 
         let mut rules = Vec::new();
-        for (i, raw_rule) in raw.rules.into_iter().enumerate() {
+        for (i, raw_rule) in raw_rules.into_iter().enumerate() {
             rules.push(
                 load_rule(raw_rule, &agent_names).with_context(|| format!("rule {}", i + 1))?,
             );
         }
 
-        Ok(Self {
-            listen: raw.proxy.listen,
-            max_connections: raw.proxy.max_connections,
-            ca_cert: base.join(raw.ca.cert),
-            ca_key: base.join(raw.ca.key),
-            extra_ca: raw.upstream.extra_ca.iter().map(|p| base.join(p)).collect(),
-            policy: Policy::new(agents, rules).map_err(|e| anyhow!(e))?,
-        })
+        Policy::new(agents, rules).map_err(|e| anyhow!(e))
     }
 }
 
