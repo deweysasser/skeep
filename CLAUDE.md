@@ -114,6 +114,9 @@ Things that are easy to get wrong here:
 - `local/` (ignored by git) holds a managed-mode instance for trying things by hand: `cd local && ../target/release/skeep`.
 - `tests/app.rs`, `binary.rs`, `stats.rs`, `logging.rs` are the template's, adapted to the `check` and `token` commands.
 
+`docs/` is what a user reads (getting started, concepts, recipes, CLI, API, security model) and `llms.txt` indexes
+it. When behaviour, a command, a route or a limit changes, change the page that states it in the same commit.
+
 `wiki/Design.md` is the source of truth for intent. Read it before proposing architecture, and update it when a design
 decision changes. `wiki/Spec.md` is a draft elaboration of it: much of it is proposal, not decision, and it lists its
 open decisions at the end. Where the two disagree, Design wins.

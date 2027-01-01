@@ -304,7 +304,7 @@ Prometheus metrics for request counts by decision, provider latency and failures
 | Agent | to read a secret | Values never travel toward the agent (§4.5); nothing in the proxy's replies or errors contains one. |
 | Agent | to send a secret to another destination | Bindings (§4.3), the `Host` check, no redirect following, per-agent upstream connections. |
 | Agent | to reach a forbidden address | Policy on the resolved address (§6.3); one resolution per connection. |
-| Agent | to reach skeep's own management API | The proxy refuses its own addresses; agent tokens are not accepted by the API. |
+| Agent | to reach skeep's own management API | The proxy refuses the management listener's address; agent tokens are not accepted by the API. |
 | User | another user's secrets, or admin rights | One authorization layer checked on every API call, per object. |
 | Upstream server | to crash or confuse the proxy | Strict HTTP parsing, size and time limits, no body interpretation. |
 | Network neighbour | an agent token | TLS on the proxy listener. |
@@ -410,11 +410,11 @@ Where speed and safety conflict, safety wins, and the conflict is written down.
 
 1. Proxy with agent tokens, static configuration file, passthrough and intercept, header injection from local
    secrets. No UI. This proves the data plane. **Built**; the README lists what it leaves out.
-   A first cut of steps 2 and 3 exists for a single administrator: store, API, CLI and UI, without users, OIDC or
-   further API tokens. The first API token is written to a file in the store directory (open decision 6).
 2. Store, the complete API, API tokens, OIDC login, the admin/user/agent grant model, dynamic agent creation, audit
-   log. skeep is usable from scripts at the end of this step.
-3. Web UI, built only on the API from step 2.
+   log. skeep is usable from scripts at the end of this step. **Built, except** API tokens beyond the first, which
+   is written to a file in the store directory (open decision 6), and the rate limit on failed authentication
+   (§11). The documents in `docs/` describe what is built; where they and this file disagree, they are right.
+3. Web UI, built only on the API from step 2. **Built.**
 4. Network rules in full: private address handling, named sets, tailnet.
 5. 1Password provider, then OAuth connections.
 
@@ -429,17 +429,18 @@ Where speed and safety conflict, safety wins, and the conflict is written down.
 - Explicit deny rules exist, and beat everything else (§6.3).
 - "All access" covers every port. The address check is what protects private resources.
 - Response redaction covers headers only (§4.5).
+- One user per agent. An administrator grants across owners, with a grant that stays (was open decision 1).
+- A user's secret approves its endpoint only at a public address; an allow rule is what opens a private one, and
+  an administrator writes it for the users or groups who may reach it (was open decision 2).
+- One right, "may define network access", covers a user's rules for their own agents, private addresses included
+  (was open decision 3).
 
 ## Open decisions
 
 Each has my recommendation; none is settled.
 
-1. **One user per agent, or several?** Recommend one. Shared agents can be handled by direct admin grants.
-2. **Can a user's secret approve a private endpoint?** Step 2 of §6.3 approves any host a secret is bound to, so a user
-   who binds a secret to `10.0.0.5` has given their agent a private address. Recommend requiring the network-rule
-   right for a binding whose host resolves to a private address.
-3. **May a user's network rules reach private addresses at all?** Recommend making it a separate right from defining
-   public rules.
+Numbers 1 to 3 are decided; see above.
+
 4. **Agents whose HTTP client will not send proxy credentials.** Options: identify by source address, or give each
    agent its own listener port. Recommend source address as an optional second identifier, later.
 5. **Profiles.** "Assign them a set of secrets" can be a list in the create call, or a named, stored set ("claude-code"
