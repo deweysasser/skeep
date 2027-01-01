@@ -2740,7 +2740,7 @@ mod tests {
             decide(&policy, "sue-claw"),
             crate::policy::Decision::Deny(_)
         ));
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3134,7 +3134,7 @@ mod tests {
         assert!(matches!(gone, Err(Error::Forbidden(_))), "{gone:?}");
         assert_eq!(store.rules(&sys()).unwrap()[0].id, id);
         store.delete_agent(&sys(), "bob-bot").unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3169,7 +3169,7 @@ mod tests {
             matches!(both, Err(Error::Invalid(_))),
             "one would replace the other"
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3193,7 +3193,7 @@ mod tests {
             policy.decide(&agent, &host, "93.184.216.34".parse().unwrap(), 443),
             crate::policy::Decision::Deny(format!("denied by rule {second}"))
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3206,7 +3206,7 @@ mod tests {
         store.pin_issuer("https://b.example").unwrap();
         assert!(store.pin_issuer("https://a.example").is_err());
         store.pin_issuer("https://b.example").unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3224,7 +3224,7 @@ mod tests {
         let bot = policy.agent("root-bot").unwrap();
         assert!(bot.secrets.is_empty() && !bot.all_access);
         assert!(store.demote_unless(&|_| false).unwrap().is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
