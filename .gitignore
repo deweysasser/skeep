@@ -17,3 +17,6 @@ admin-token
 *.db-wal
 *.db-shm
 .playwright-mcp
+
+# Obsidian settings for the wiki
+/wiki/.obsidian
