@@ -68,7 +68,8 @@ A connection is judged in this order, and the first match wins:
 1. a `deny` rule matches: refused;
 2. the agent holds a secret bound to this host and port: intercepted;
 3. an `allow` rule matches: passed through;
-4. the agent has `all_access` and the address is public: passed through;
+4. the agent has `all_access` and the address is public: passed through. An agent that does not say follows
+   the default (`default_access` in the file; `skeep rule default allow|deny` or the Rules page with a store);
 5. otherwise: refused.
 
 The name is resolved once, the resulting address is judged, and that address is the one connected to.
@@ -120,6 +121,8 @@ skeep agent set claude --no-secrets                     # takes every secret awa
 skeep agent token claude                                # replaces the token
 skeep rule add allow 10.0.0.5 --port 443 --agent claude
 skeep rule add deny '*.example.com'
+skeep rule default deny                                 # agents reach approved endpoints only, unless they say
+skeep agent set claude --all-access default             # yes, no, or follow the default
 skeep log                                               # what the proxy has just done
 skeep audit                                             # management changes
 ```
@@ -128,7 +131,7 @@ A secret's binding and a grant each name the methods they cover: `read` (`GET`, 
 and `POST`, `PUT`, `PATCH`, `DELETE`), single methods, or any mix, as in `github:read,DELETE`. Leaving them out means
 every method. The secret is injected only on a method that both the binding and the grant allow.
 
-Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, `agents`, `rules`, `activity`,
+Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, `agents`, `rules`, `settings`, `activity`,
 `audit`, `session`) with `Authorization: Bearer <token>`, or with the session cookie of a signed-in person plus,
 for any change, the session's CSRF token in `X-CSRF-Token`; the UI uses nothing else. `audit` gives at most 1000
 changes at a time and takes `before=<id>` for older ones. No answer contains a secret value. An agent

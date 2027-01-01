@@ -173,12 +173,13 @@ function showCredentials(c) {
 // managed on its own screen.
 async function agents() {
   if (selected) return agent(selected);
-  const [all, allRules] = await Promise.all([api('GET', 'agents'), api('GET', 'rules')]);
+  const [all, allRules, settings] = await Promise.all([
+    api('GET', 'agents'), api('GET', 'rules'), api('GET', 'settings')]);
   const rows = all.map((a) => {
     const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
     return el('tr', {},
       el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(a.name); } }, a.name)),
-      el('td', {}, a.all_access ? 'any public address' : 'approved endpoints only'),
+      el('td', {}, reach(a.access, settings.default_access)),
       el('td', {}, a.secrets.length),
       el('td', {}, own),
       el('td', { class: 'actions' }, el('button', { onclick: () => open(a.name) }, 'Manage')));
@@ -192,7 +193,7 @@ async function agents() {
       act(async () => {
         const made = await api('POST', 'agents', {
           name: data.get('name'),
-          all_access: data.get('all_access') === 'on',
+          access: data.get('access'),
           secrets: [],
         });
         selected = made.name;
@@ -202,12 +203,30 @@ async function agents() {
   },
     el('h3', {}, 'New agent'),
     field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
-    el('label', { class: 'check' }, el('input', { type: 'checkbox', name: 'all_access' }),
-      'All access (any public address)'),
+    el('label', {}, 'Other public sites', accessSelect('default', settings.default_access)),
     el('div', {}, el('button', {}, 'Create agent')),
     el('p', { class: 'wide muted' }, 'Secrets and network access are set on the agent\'s own screen.'));
 
-  return [table(['Agent', 'Default access', 'Secrets', 'Own rules', ''], rows), form];
+  return [table(['Agent', 'Other public sites', 'Secrets', 'Own rules', ''], rows), form];
+}
+
+const ALLOWED = 'allowed';
+const BLOCKED = 'blocked';
+
+// What an agent's setting comes to, given the default.
+function reach(access, byDefault) {
+  if (access === 'yes') return ALLOWED;
+  if (access === 'no') return BLOCKED;
+  return `${byDefault ? ALLOWED : BLOCKED} (default)`;
+}
+
+// Yes, No, or follow the default, for sites that no secret or rule approves.
+function accessSelect(access, byDefault, onchange) {
+  const option = (value, label) => el('option', { value, selected: value === access }, label);
+  return el('select', { name: 'access', onchange },
+    option('default', `Default (now ${byDefault ? ALLOWED : BLOCKED})`),
+    option('yes', 'Yes'),
+    option('no', 'No'));
 }
 
 function open(name) {
@@ -231,8 +250,8 @@ function ruleFrom(data) {
 
 // One agent: what it may use and where it may connect.
 async function agent(name) {
-  const [all, known, allRules] = await Promise.all([
-    api('GET', 'agents'), api('GET', 'secrets'), api('GET', 'rules')]);
+  const [all, known, allRules, settings] = await Promise.all([
+    api('GET', 'agents'), api('GET', 'secrets'), api('GET', 'rules'), api('GET', 'settings')]);
   const a = all.find((x) => x.name === name);
   if (!a) {
     selected = null;
@@ -337,9 +356,9 @@ async function agent(name) {
     granted.length ? table(['Secret', 'Granted for', 'Used on', ''], secretRows) : el('p', { class: 'muted' }, 'None granted.'),
     grant,
     el('h3', {}, 'Network access'),
-    el('label', { class: 'check' },
-      el('input', { type: 'checkbox', checked: a.all_access, onchange: (e) => put({ all_access: e.target.checked }) }),
-      'All access: any public address. Private addresses still need an allow rule.'),
+    el('label', { class: 'check' }, 'May reach public sites that no secret or rule approves:',
+      accessSelect(a.access, settings.default_access, (e) => put({ access: e.target.value }))),
+    el('p', { class: 'muted' }, 'Private addresses always need an allow rule.'),
     mine.length ? table(['', 'Destination', '', ''], ruleRows) : el('p', { class: 'muted' }, 'No rules of its own.'),
     addRule,
     implied.length || inherited.length ? el('details', {},
@@ -577,7 +596,17 @@ async function secret(name) {
 }
 
 async function rules() {
-  const all = await api('GET', 'rules');
+  const [all, settings] = await Promise.all([api('GET', 'rules'), api('GET', 'settings')]);
+  const byDefault = el('div', { class: 'setting' },
+    el('label', { class: 'check' },
+      el('input', {
+        type: 'checkbox', checked: settings.default_access,
+        onchange: (e) => act(() => api('PUT', 'settings', { default_access: e.target.checked })),
+      }),
+      el('strong', {}, 'Default access: '),
+      'agents may reach any public site, not only the ones a secret or a rule approves.'),
+    el('p', { class: 'muted' },
+      'Each agent follows this unless its own screen says Yes or No. Private addresses always need an allow rule.'));
   const rows = all.map((r) => el('tr', {},
     el('td', {}, r.id),
     el('td', { class: r.action }, r.action),
@@ -609,7 +638,7 @@ async function rules() {
       'A deny rule beats everything. An allow rule passes the connection through untouched, ' +
       'and is how a private address is opened.'));
 
-  return [table(['Id', 'Action', 'Target', 'Ports', 'Agents', ''], rows), form];
+  return [byDefault, table(['Id', 'Action', 'Target', 'Ports', 'Agents', ''], rows), form];
 }
 
 function time(t) {

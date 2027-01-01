@@ -28,7 +28,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{RawBinding, RawRule};
+use crate::config::{Access, RawBinding, RawRule};
 use crate::oidc::Oidc;
 use crate::policy::Policy;
 use crate::proxy::Shared;
@@ -90,8 +90,9 @@ struct PutSecret {
 #[serde(deny_unknown_fields)]
 struct CreateAgent {
     name: String,
+    /// Left out, the agent follows the default.
     #[serde(default)]
-    all_access: bool,
+    access: Access,
     #[serde(default)]
     secrets: Vec<String>,
 }
@@ -99,8 +100,14 @@ struct CreateAgent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateAgent {
-    all_access: Option<bool>,
+    access: Option<Access>,
     secrets: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    default_access: bool,
 }
 
 impl Manage {
@@ -504,14 +511,14 @@ impl Manage {
             ("GET", ["agents"]) => store.agents().map(|v| ok(&v)).map_err(Error::from),
             ("POST", ["agents"]) => parse::<CreateAgent>(body).and_then(|input| {
                 let (token, policy) =
-                    store.create_agent(actor, &input.name, input.all_access, &input.secrets)?;
+                    store.create_agent(actor, &input.name, input.access, &input.secrets)?;
                 let mut reply = self.apply(policy, &self.credentials(&input.name, &token));
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
             ("PUT", ["agents", name]) => parse::<UpdateAgent>(body).and_then(|input| {
                 let policy =
-                    store.update_agent(actor, name, input.all_access, input.secrets.as_deref())?;
+                    store.update_agent(actor, name, input.access, input.secrets.as_deref())?;
                 Ok(self.apply(policy, &json!({ "name": name })))
             }),
             ("POST", ["agents", name, "token"]) => store
@@ -520,6 +527,14 @@ impl Manage {
             ("DELETE", ["agents", name]) => store
                 .delete_agent(actor, name)
                 .map(|policy| self.apply(policy, &json!({}))),
+            ("GET", ["settings"]) => store
+                .default_access()
+                .map(|on| ok(&json!({ "default_access": on })))
+                .map_err(Error::from),
+            ("PUT", ["settings"]) => parse::<Settings>(body).and_then(|input| {
+                let policy = store.set_default_access(actor, input.default_access)?;
+                Ok(self.apply(policy, &json!({ "default_access": input.default_access })))
+            }),
             ("GET", ["rules"]) => store.rules().map(|v| ok(&v)).map_err(Error::from),
             ("POST", ["rules"]) => parse::<RawRule>(body).and_then(|rule| {
                 let (id, policy) = store.add_rule(actor, &rule)?;

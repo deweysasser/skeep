@@ -71,7 +71,7 @@ pub enum AgentCommand {
     /// Create an agent and print its token, which is shown once.
     Add {
         name: String,
-        /// Let it reach any public address.
+        /// Let it reach any public address. Without this it follows the default.
         #[arg(long)]
         all_access: bool,
         /// A secret to grant; repeat for more. `NAME:read`, `NAME:write` or `NAME:GET,POST`
@@ -82,9 +82,10 @@ pub enum AgentCommand {
     /// Change what an agent is granted. What is not named is kept.
     Set {
         name: String,
-        /// Turn "all access" on or off.
-        #[arg(long, value_name = "BOOL")]
-        all_access: Option<bool>,
+        /// Whether it may reach any public address: `yes`, `no`, or `default` to follow
+        /// the default set with `rule default`.
+        #[arg(long, value_name = "yes|no|default", value_parser = ["yes", "no", "default", "true", "false"])]
+        all_access: Option<String>,
         /// The secrets it is to have, replacing the current set; repeat for more.
         /// `NAME:read`, `NAME:write` or `NAME:GET,POST` limits the methods it is used on.
         #[arg(long = "secret", value_name = "NAME[:METHODS]")]
@@ -179,6 +180,12 @@ pub enum RuleCommand {
     },
     /// Delete a rule by its id.
     Rm { id: i64 },
+    /// Show or set what an agent may reach when it does not say: `allow` is any public
+    /// address, `deny` is approved endpoints only.
+    Default {
+        #[arg(value_parser = ["allow", "deny"])]
+        action: Option<String>,
+    },
 }
 
 /// Show what the proxy has just done, newest first.
@@ -390,11 +397,7 @@ impl AgentArgs {
                 let answer = api.call(Method::GET, "agents", None).await?;
                 show(ctx, api, &answer, |out, a| {
                     let rows = rows(a, |a| {
-                        vec![
-                            text(&a["name"]),
-                            text(&a["all_access"]),
-                            text(&a["secrets"]),
-                        ]
+                        vec![text(&a["name"]), text(&a["access"]), text(&a["secrets"])]
                     });
                     table(out, &["AGENT", "ALL-ACCESS", "SECRETS"], &rows)
                 })
@@ -404,7 +407,10 @@ impl AgentArgs {
                 all_access,
                 secrets,
             } => {
-                let body = json!({ "name": name, "all_access": all_access, "secrets": secrets });
+                let mut body = json!({ "name": name, "secrets": secrets });
+                if *all_access {
+                    body["access"] = json!("yes");
+                }
                 let answer = api.call(Method::POST, "agents", Some(body)).await?;
                 show(ctx, api, &answer, credentials)
             }
@@ -416,7 +422,12 @@ impl AgentArgs {
             } => {
                 let mut body = serde_json::Map::new();
                 if let Some(all_access) = all_access {
-                    body.insert("all_access".into(), json!(all_access));
+                    let value = match all_access.as_str() {
+                        "true" => "yes",
+                        "false" => "no",
+                        other => other,
+                    };
+                    body.insert("access".into(), json!(value));
                 }
                 if *no_secrets || !secrets.is_empty() {
                     body.insert("secrets".into(), json!(secrets));
@@ -576,6 +587,23 @@ impl RuleArgs {
                 let answer = api.call(Method::POST, "rules", Some(rule)).await?;
                 show(ctx, api, &answer, |out, r| {
                     writeln!(out, "added rule {}", r["id"])
+                })
+            }
+            RuleCommand::Default { action } => {
+                let answer = match action {
+                    Some(action) => {
+                        let body = json!({ "default_access": action == "allow" });
+                        api.call(Method::PUT, "settings", Some(body)).await?
+                    }
+                    None => api.call(Method::GET, "settings", None).await?,
+                };
+                show(ctx, api, &answer, |out, s| {
+                    let what = if s["default_access"] == json!(true) {
+                        "allow: any public address"
+                    } else {
+                        "deny: approved endpoints only"
+                    };
+                    writeln!(out, "default access: {what}")
                 })
             }
             RuleCommand::Rm { id } => {

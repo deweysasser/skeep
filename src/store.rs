@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::config::{RawAgent, RawBinding, RawRule, RawSecret, build_policy, parse_grant};
+use crate::config::{Access, RawAgent, RawBinding, RawRule, RawSecret, build_policy, parse_grant};
 use crate::policy::Policy;
 use crate::secret::{Secret, TokenHash, generate_token};
 
@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS grant_ (
 CREATE TABLE IF NOT EXISTS rule (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
     spec TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS setting (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS api_token (
     name    TEXT PRIMARY KEY,
@@ -113,7 +117,7 @@ pub struct SecretView {
 pub struct AgentView {
     pub name: String,
     pub created: String,
-    pub all_access: bool,
+    pub access: Access,
     pub secrets: Vec<String>,
 }
 
@@ -339,10 +343,10 @@ impl Store {
         &mut self,
         actor: &str,
         name: &str,
-        all_access: bool,
+        access: Access,
         secrets: &[String],
     ) -> Result<(Secret, Policy), Error> {
-        let detail = grant_detail(Some(all_access), Some(secrets));
+        let detail = grant_detail(Some(access), Some(secrets));
         self.change(actor, "create agent", name, &detail, |tx, _| {
             if exists(tx, "agent", name)? {
                 return Err(Error::Exists(format!("agent {name:?}")));
@@ -351,7 +355,12 @@ impl Store {
             tx.execute(
                 "INSERT INTO agent (name, token_sha256, all_access, created) \
                  VALUES (?1, ?2, ?3, ?4)",
-                params![name, TokenHash::of(&token).to_hex(), all_access, now()],
+                params![
+                    name,
+                    TokenHash::of(&token).to_hex(),
+                    access_code(access),
+                    now()
+                ],
             )?;
             set_grants(tx, name, secrets)?;
             Ok(token)
@@ -368,18 +377,18 @@ impl Store {
         &mut self,
         actor: &str,
         name: &str,
-        all_access: Option<bool>,
+        access: Option<Access>,
         secrets: Option<&[String]>,
     ) -> Result<Policy, Error> {
-        let detail = grant_detail(all_access, secrets);
+        let detail = grant_detail(access, secrets);
         let ((), policy) = self.change(actor, "update agent", name, &detail, |tx, _| {
             if !exists(tx, "agent", name)? {
                 return Err(Error::NotFound(format!("agent {name:?}")));
             }
-            if let Some(all_access) = all_access {
+            if let Some(access) = access {
                 tx.execute(
                     "UPDATE agent SET all_access = ?2 WHERE name = ?1",
-                    params![name, all_access],
+                    params![name, access_code(access)],
                 )?;
             }
             if let Some(secrets) = secrets {
@@ -411,6 +420,37 @@ impl Store {
             }
             Ok(token)
         })
+    }
+
+    /// Whether an agent that does not say may reach any public address.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn default_access(&self) -> anyhow::Result<bool> {
+        default_access(&self.db)
+    }
+
+    /// Sets the default that agents follow unless they say otherwise.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn set_default_access(&mut self, actor: &str, on: bool) -> Result<Policy, Error> {
+        let detail = if on {
+            "any public address"
+        } else {
+            "approved endpoints only"
+        };
+        let ((), policy) = self.change(actor, "set default access", "", detail, |tx, _| {
+            tx.execute(
+                "INSERT INTO setting (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![DEFAULT_ACCESS, if on { "true" } else { "false" }],
+            )?;
+            Ok(())
+        })?;
+        Ok(policy)
     }
 
     /// Deletes an agent and its grants.
@@ -521,7 +561,7 @@ impl Store {
         let mut query = self
             .db
             .prepare("SELECT name, created, all_access FROM agent ORDER BY name")?;
-        let rows: Vec<(String, String, bool)> = query
+        let rows: Vec<(String, String, i64)> = query
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
@@ -530,7 +570,7 @@ impl Store {
             out.push(AgentView {
                 name,
                 created,
-                all_access,
+                access: access_from(all_access),
                 secrets,
             });
         }
@@ -583,10 +623,48 @@ impl Store {
     }
 }
 
-fn grant_detail(all_access: Option<bool>, secrets: Option<&[String]>) -> String {
+/// An agent's own answer to "any public address?" as the database keeps it. The
+/// column holds 1 for yes and 2 for "follow the default"; anything else is no.
+fn access_code(access: Access) -> i64 {
+    match access {
+        Access::No => 0,
+        Access::Yes => 1,
+        Access::Default => 2,
+    }
+}
+
+fn access_from(code: i64) -> Access {
+    match code {
+        1 => Access::Yes,
+        2 => Access::Default,
+        _ => Access::No,
+    }
+}
+
+const DEFAULT_ACCESS: &str = "default_access";
+
+fn default_access(db: &Connection) -> anyhow::Result<bool> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT value FROM setting WHERE key = ?1",
+            params![DEFAULT_ACCESS],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("true"))
+}
+
+fn grant_detail(access: Option<Access>, secrets: Option<&[String]>) -> String {
     let mut parts = Vec::new();
-    if let Some(all_access) = all_access {
-        parts.push(format!("all access {all_access}"));
+    if let Some(access) = access {
+        parts.push(format!(
+            "all access {}",
+            match access {
+                Access::Yes => "yes",
+                Access::No => "no",
+                Access::Default => "default",
+            }
+        ));
     }
     if let Some(secrets) = secrets {
         parts.push(format!("secrets [{}]", secrets.join(", ")));
@@ -692,7 +770,7 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
     {
         let mut query =
             db.prepare("SELECT name, token_sha256, all_access FROM agent ORDER BY name")?;
-        let rows: Vec<(String, String, bool)> = query
+        let rows: Vec<(String, String, i64)> = query
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (name, token_sha256, all_access) in rows {
@@ -700,7 +778,7 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
             agents.push(RawAgent {
                 name,
                 token_sha256,
-                all_access,
+                all_access: access_from(all_access).all_access(),
                 secrets,
             });
         }
@@ -717,7 +795,14 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
             .collect::<anyhow::Result<Vec<RawRule>>>()?
     };
 
-    build_policy(secrets, agents, rules, Path::new("."), &|_| None)
+    build_policy(
+        secrets,
+        agents,
+        rules,
+        default_access(db)?,
+        Path::new("."),
+        &|_| None,
+    )
 }
 
 /// The associated data that ties a sealed value to its record.
@@ -870,7 +955,7 @@ mod tests {
                 )
                 .unwrap();
             token = store
-                .create_agent("t", "bot", false, &["key".into()])
+                .create_agent("t", "bot", Access::No, &["key".into()])
                 .unwrap()
                 .0;
         }
@@ -925,8 +1010,8 @@ mod tests {
     fn an_agent_named_in_a_rule_can_be_deleted() {
         let dir = temp("rule-agent");
         let mut store = Store::open(&dir).unwrap();
-        store.create_agent("t", "bot", false, &[]).unwrap();
-        store.create_agent("t", "other", false, &[]).unwrap();
+        store.create_agent("t", "bot", Access::No, &[]).unwrap();
+        store.create_agent("t", "other", Access::No, &[]).unwrap();
         let rule = |agents: &[&str]| RawRule {
             action: crate::config::RawAction::Allow,
             host: Some("a.com".into()),
@@ -953,7 +1038,7 @@ mod tests {
             .put_secret("t", "key", Some(&secret("v")), Some(&[binding("a.com")]))
             .unwrap();
         let (token, policy) = store
-            .create_agent("t", "bot", false, &["key:read,purge".into()])
+            .create_agent("t", "bot", Access::No, &["key:read,purge".into()])
             .unwrap();
         let kept = ["key:GET,HEAD,OPTIONS,PURGE"];
         assert_eq!(store.agents().unwrap()[0].secrets, kept);
@@ -986,12 +1071,50 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_follows_the_default_unless_it_says() {
+        let dir = temp("default-access");
+        let mut store = Store::open(&dir).unwrap();
+        let mut tokens = Vec::new();
+        for (name, access) in [
+            ("yes", Access::Yes),
+            ("no", Access::No),
+            ("def", Access::Default),
+        ] {
+            tokens.push((name, store.create_agent("t", name, access, &[]).unwrap().0));
+        }
+        let reach = |policy: &Policy| -> Vec<bool> {
+            tokens
+                .iter()
+                .map(|(name, token)| policy.authenticate(name, token).unwrap().all_access)
+                .collect()
+        };
+        assert!(!store.default_access().unwrap());
+        assert_eq!(reach(&store.policy().unwrap()), [true, false, false]);
+
+        let policy = store.set_default_access("t", true).unwrap();
+        assert_eq!(reach(&policy), [true, false, true]);
+        assert_eq!(store.agents().unwrap()[0].access, Access::Default);
+
+        // It is kept, and an agent can be told to stop following it.
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        assert!(store.default_access().unwrap());
+        let policy = store
+            .update_agent("t", "def", Some(Access::No), None)
+            .unwrap();
+        assert_eq!(reach(&policy), [true, false, false]);
+        let policy = store.set_default_access("t", false).unwrap();
+        assert_eq!(reach(&policy), [true, false, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_audit_log_is_read_in_pages() {
         let dir = temp("audit-pages");
         let mut store = Store::open(&dir).unwrap();
         for n in 0..5 {
             store
-                .create_agent("t", &format!("a{n}"), false, &[])
+                .create_agent("t", &format!("a{n}"), Access::No, &[])
                 .unwrap();
         }
         let first = store.audit(2, None).unwrap();
@@ -1016,12 +1139,12 @@ mod tests {
             .put_secret("t", "two", Some(&secret("2")), Some(&[binding("a.com")]))
             .unwrap();
         // Both would write the same header to the same host.
-        let refused = store.create_agent("t", "bot", false, &["one".into(), "two".into()]);
+        let refused = store.create_agent("t", "bot", Access::No, &["one".into(), "two".into()]);
         assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
         assert_eq!(store.agents().unwrap().len(), 0);
 
         assert!(matches!(
-            store.create_agent("t", "bot", false, &["missing".into()]),
+            store.create_agent("t", "bot", Access::No, &["missing".into()]),
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
@@ -1040,7 +1163,7 @@ mod tests {
         assert_eq!(store.secrets().unwrap().len(), 2);
 
         store
-            .create_agent("t", "bot", true, &["one".into()])
+            .create_agent("t", "bot", Access::Yes, &["one".into()])
             .unwrap();
         let rule = RawRule {
             action: RawAction::Deny,
@@ -1076,7 +1199,7 @@ mod tests {
             )
             .unwrap();
         store
-            .create_agent("t", "bot", false, &["key".into()])
+            .create_agent("t", "bot", Access::No, &["key".into()])
             .unwrap();
         store.delete_secret("t", "key").unwrap();
         assert_eq!(store.agents().unwrap()[0].secrets, Vec::<String>::new());

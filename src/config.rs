@@ -78,6 +78,9 @@ struct RawConfig {
     store: Option<RawStore>,
     manage: Option<RawManage>,
     oidc: Option<RawOidc>,
+    /// Whether an agent that does not say may reach any public address.
+    #[serde(default)]
+    default_access: bool,
     #[serde(default, rename = "secret")]
     secrets: Vec<RawSecret>,
     #[serde(default, rename = "agent")]
@@ -254,8 +257,8 @@ fn default_format() -> String {
 pub struct RawAgent {
     pub name: String,
     pub token_sha256: String,
-    #[serde(default)]
-    pub all_access: bool,
+    /// Left out, the agent follows the default.
+    pub all_access: Option<bool>,
     #[serde(default)]
     pub secrets: Vec<String>,
 }
@@ -336,9 +339,13 @@ impl Config {
         }
         let store = match (raw.store, raw.manage) {
             (Some(store), manage) => {
-                if !(raw.secrets.is_empty() && raw.agents.is_empty() && raw.rules.is_empty()) {
+                if !(raw.secrets.is_empty()
+                    && raw.agents.is_empty()
+                    && raw.rules.is_empty()
+                    && !raw.default_access)
+                {
                     bail!(
-                        "with [store], secrets, agents and rules are kept in the store; \
+                        "with [store], secrets, agents, rules and the default access are kept in the store; \
                          remove them from this file and add them through the API"
                     );
                 }
@@ -358,7 +365,14 @@ impl Config {
             ca_cert: base.join(raw.ca.cert),
             ca_key: base.join(raw.ca.key),
             extra_ca: raw.upstream.extra_ca.iter().map(|p| base.join(p)).collect(),
-            policy: build_policy(raw.secrets, raw.agents, raw.rules, base, env)?,
+            policy: build_policy(
+                raw.secrets,
+                raw.agents,
+                raw.rules,
+                raw.default_access,
+                base,
+                env,
+            )?,
             store,
         })
     }
@@ -374,6 +388,7 @@ pub fn build_policy(
     raw_secrets: Vec<RawSecret>,
     raw_agents: Vec<RawAgent>,
     raw_rules: Vec<RawRule>,
+    default_access: bool,
     base: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Policy> {
@@ -391,8 +406,10 @@ pub fn build_policy(
         let mut agents = Vec::new();
         for raw_agent in raw_agents {
             let name = raw_agent.name.clone();
-            agents
-                .push(load_agent(raw_agent, &secrets).with_context(|| format!("agent {name:?}"))?);
+            agents.push(
+                load_agent(raw_agent, &secrets, default_access)
+                    .with_context(|| format!("agent {name:?}"))?,
+            );
         }
         let agent_names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
 
@@ -493,6 +510,29 @@ fn load_binding(raw: RawBinding) -> anyhow::Result<Binding> {
     })
 }
 
+/// An agent's own answer to "may it reach any public address?".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Yes,
+    No,
+    /// Whatever the default says at the time.
+    #[default]
+    Default,
+}
+
+impl Access {
+    /// As an agent's `all_access` is written, where leaving it out is the default.
+    #[must_use]
+    pub fn all_access(self) -> Option<bool> {
+        match self {
+            Self::Yes => Some(true),
+            Self::No => Some(false),
+            Self::Default => None,
+        }
+    }
+}
+
 /// Reads a set of methods as it is written. `read` stands for `GET`, `HEAD` and
 /// `OPTIONS`; `write` for those and `POST`, `PUT`, `PATCH` and `DELETE`; `*` for every
 /// method, which is `None`. The set is everything the words name together.
@@ -551,7 +591,11 @@ pub fn parse_grant(grant: &str) -> anyhow::Result<(&str, Option<Vec<Method>>)> {
     Ok((name, methods))
 }
 
-fn load_agent(raw: RawAgent, secrets: &HashMap<String, Arc<SecretDef>>) -> anyhow::Result<Agent> {
+fn load_agent(
+    raw: RawAgent,
+    secrets: &HashMap<String, Arc<SecretDef>>,
+    default_access: bool,
+) -> anyhow::Result<Agent> {
     check_name(&raw.name)?;
     let token = TokenHash::from_hex(&raw.token_sha256).map_err(|e| anyhow!("token_sha256: {e}"))?;
     let mut granted = Vec::new();
@@ -574,7 +618,7 @@ fn load_agent(raw: RawAgent, secrets: &HashMap<String, Arc<SecretDef>>) -> anyho
     Ok(Agent {
         name: raw.name,
         token,
-        all_access: raw.all_access,
+        all_access: raw.all_access.unwrap_or(default_access),
         secrets: granted,
     })
 }
