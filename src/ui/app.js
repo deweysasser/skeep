@@ -15,6 +15,10 @@ if (location.hash.startsWith('#token=')) {
 // script cannot read, and changes must carry the session's CSRF token.
 let session = null;
 let status = {};
+// Who is signed in: { user, admin, rules }. A token is an administrator.
+let me = {};
+// The users, by id, when the caller is an administrator; for showing owners.
+let people = [];
 let tab = 'Agents';
 // The agent whose own screen is open, if any.
 let selected = null;
@@ -93,6 +97,7 @@ async function start() {
   }
   try {
     status = await api('GET', 'status');
+    me = await api('GET', 'session');
   } catch (e) {
     return;
   }
@@ -100,7 +105,7 @@ async function start() {
   $('app').hidden = false;
   $('signout').hidden = false;
   $('signout').textContent = session ? 'Sign out' : 'Forget token';
-  $('who').textContent = session ? session.actor.replace(/^user:/, '') : '';
+  $('who').textContent = (me.user ? me.user.label : 'API token') + (me.admin ? ' · administrator' : '');
   $('status').replaceChildren(
     'proxy ', el('code', {}, status.proxy), ' · ',
     el('a', { href: status.ca, download: 'skeep-ca.pem' }, 'CA certificate'),
@@ -108,21 +113,40 @@ async function start() {
   show(tab);
 }
 
-const views = { Agents: agents, Secrets: secrets, Rules: rules, Activity: activity, Audit: audit };
+const views = { Agents: agents, Secrets: secrets, Rules: rules, Activity: activity, Users: users, Audit: audit };
+const adminOnly = ['Users', 'Audit'];
+
+// Whose something is, in words.
+function ownerName(owner) {
+  if (owner == null) return 'system';
+  if (me.user && me.user.id === owner) return 'you';
+  const person = people.find((u) => u.id === owner);
+  return person ? person.label : owner;
+}
+
+// A choice of owner: the system or an admitted user. `onchange` gets the id, or null.
+function ownerSelect(owner, onchange) {
+  const option = (value, label) => el('option', { value, selected: value === (owner || '') }, label);
+  return el('select', { onchange: (e) => onchange(e.target.value || null) },
+    option('', 'system'),
+    people.filter((u) => u.admitted || u.id === owner).map((u) => option(u.id, u.label)));
+}
 
 async function show(name) {
   tab = name;
   selected = null;
   clearInterval(timer);
   $('message').textContent = '';
-  $('tabs').replaceChildren(...Object.keys(views).map((v) =>
-    el('button', { class: v === tab ? 'on' : '', onclick: () => show(v) }, v)));
+  $('tabs').replaceChildren(...Object.keys(views)
+    .filter((v) => me.admin || !adminOnly.includes(v))
+    .map((v) => el('button', { class: v === tab ? 'on' : '', onclick: () => show(v) }, v)));
   await redraw();
   if (name === 'Activity') timer = setInterval(redraw, 2000);
 }
 
 async function redraw() {
   try {
+    if (me.admin) people = await api('GET', 'users');
     $('view').replaceChildren(...await views[tab]());
   } catch (e) {
     $('message').textContent = e.message;
@@ -179,6 +203,7 @@ async function agents() {
     const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
     return el('tr', {},
       el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(a.name); } }, a.name)),
+      me.admin ? el('td', {}, ownerName(a.owner)) : null,
       el('td', {}, reach(a.access, settings.default_access)),
       el('td', {}, a.secrets.length),
       el('td', {}, own),
@@ -193,7 +218,7 @@ async function agents() {
       act(async () => {
         const made = await api('POST', 'agents', {
           name: data.get('name'),
-          access: data.get('access'),
+          access: data.get('access') || 'default',
           secrets: [],
         });
         selected = made.name;
@@ -203,11 +228,13 @@ async function agents() {
   },
     el('h3', {}, 'New agent'),
     field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
-    el('label', {}, 'Other public sites', accessSelect('default', settings.default_access)),
+    me.rules ? el('label', {}, 'Other public sites', accessSelect('default', settings.default_access)) : null,
     el('div', {}, el('button', {}, 'Create agent')),
-    el('p', { class: 'wide muted' }, 'Secrets and network access are set on the agent\'s own screen.'));
+    el('p', { class: 'wide muted' },
+      `It will belong to ${me.user ? 'you' : 'the system'}. Secrets and network access are set on its own screen.`));
 
-  return [table(['Agent', 'Other public sites', 'Secrets', 'Own rules', ''], rows), form];
+  const head = ['Agent', me.admin ? 'Owner' : null, 'Other public sites', 'Secrets', 'Own rules', ''];
+  return [table(head.filter((h) => h != null), rows), form];
 }
 
 const ALLOWED = 'allowed';
@@ -233,6 +260,14 @@ function open(name) {
   selected = name;
   $('message').textContent = '';
   redraw();
+}
+
+// Whom a rule is for, in words.
+function scope(r) {
+  const who = [...(r.agents || []),
+    ...(r.users || []).map((u) => 'every agent of ' + ownerName(u)),
+    ...(r.groups || []).map((g) => 'every agent of group ' + g)];
+  return who.length ? who.join(', ') : 'every agent';
 }
 
 function target(r) {
@@ -262,6 +297,10 @@ async function agent(name) {
 
   const head = el('div', { class: 'bar' },
     el('h2', { class: 'mono' }, a.name),
+    me.admin
+      ? el('label', { class: 'check' }, 'Owner',
+        ownerSelect(a.owner, (owner) => act(() => api('PUT', `agents/${a.name}/owner`, { owner }))))
+      : null,
     el('button', {
       onclick: () => confirm(`Replace the token of ${a.name}? The old one stops working.`) &&
         act(async () => showCredentials(await api('POST', `agents/${a.name}/token`))),
@@ -273,19 +312,24 @@ async function agent(name) {
     }, 'Delete agent'));
 
   // Secrets: only the granted ones are listed; another is found by typing its name.
+  // The agent's owner may grant what they hold. An administrator may grant anything.
   const grants = a.secrets.map(grantOf);
   const setGrants = (next) => put({ secrets: next.map(grantText) });
-  const granted = grants.map((g) => ({ ...known.find((s) => s.name === g.name), grant: g }));
-  const others = known.filter((s) => !grants.some((g) => g.name === s.name));
+  const granted = grants.map((g) => ({
+    name: g.name, bindings: [], held: false, ...known.find((s) => s.name === g.name), grant: g,
+  }));
+  const others = known.filter((s) => s.held && !grants.some((g) => g.name === s.name));
   const secretRows = granted.map((s) => el('tr', {},
     el('td', { class: 'mono' }, s.name),
-    el('td', {}, methodBoxes(s.grant.methods, (words) => {
-      if (!words.length) {
-        $('message').textContent = 'Tick Read or Write, or name a method. To take the secret away, withdraw it.';
-        return;
-      }
-      setGrants(grants.map((g) => (g.name === s.name ? { name: g.name, methods: expand(words) } : g)));
-    })),
+    el('td', {}, s.held
+      ? methodBoxes(s.grant.methods, (words) => {
+        if (!words.length) {
+          $('message').textContent = 'Tick Read or Write, or name a method. To take the secret away, withdraw it.';
+          return;
+        }
+        setGrants(grants.map((g) => (g.name === s.name ? { name: g.name, methods: expand(words) } : g)));
+      })
+      : el('span', { class: 'muted' }, `${methods(s.grant.methods)}: granted by an administrator`)),
     el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b, s.grant)))),
     el('td', { class: 'actions' }, el('button', {
       class: 'danger', onclick: () => setGrants(grants.filter((g) => g.name !== s.name)),
@@ -316,16 +360,25 @@ async function agent(name) {
   // Network: rules naming this agent can be changed here; the rest are shown so the
   // whole picture is on one screen.
   const mine = allRules.filter((r) => r.agents && r.agents.includes(a.name));
-  const everyone = allRules.filter((r) => !r.agents);
+  const everyone = allRules.filter((r) => !r.agents && !r.users && !r.groups);
+  // A user is shown only the groups of a rule that they are in themselves.
+  const owner = people.find((u) => u.id === a.owner);
+  const inGroup = (g) => (owner ? owner.groups.includes(g) : !me.admin);
+  const forOwner = a.owner == null ? [] : allRules.filter((r) =>
+    (r.users || []).includes(a.owner) || (r.groups || []).some(inGroup));
   const ruleRows = mine.map((r) => {
     const shared = r.agents.filter((n) => n !== a.name);
+    let action = el('span', { class: 'muted' }, 'set by an administrator');
+    if (r.mine) {
+      action = shared.length
+        ? el('span', { class: 'muted' }, 'shared: change it under Rules')
+        : el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Remove');
+    }
     return el('tr', {},
       el('td', { class: r.action }, r.action),
       el('td', { class: 'mono' }, target(r)),
       el('td', { class: 'muted' }, shared.length ? 'also ' + shared.join(', ') : ''),
-      el('td', { class: 'actions' }, shared.length
-        ? el('span', { class: 'muted' }, 'shared: change it under Rules')
-        : el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Remove')));
+      el('td', { class: 'actions' }, action));
   });
   const addRule = el('form', {
     class: 'inline',
@@ -344,11 +397,18 @@ async function agent(name) {
   const implied = granted.flatMap((s) => s.bindings.map((b) => el('tr', {},
     el('td', { class: 'intercept' }, 'allow'),
     el('td', { class: 'mono' }, `${b.host} : ${b.port}`),
-    el('td', { class: 'muted' }, 'secret ' + s.name))));
+    el('td', { class: 'muted' }, 'secret ' + s.name +
+      (s.owner != null ? ' (a user\'s: public addresses, or where a rule allows)' : '')))));
   const inherited = everyone.map((r) => el('tr', {},
     el('td', { class: r.action }, r.action),
     el('td', { class: 'mono' }, target(r)),
-    el('td', { class: 'muted' }, 'every agent')));
+    el('td', { class: 'muted' }, 'every agent')))
+    .concat(forOwner.map((r) => el('tr', {},
+      el('td', { class: r.action }, r.action),
+      el('td', { class: 'mono' }, target(r)),
+      el('td', { class: 'muted' }, (r.users || []).includes(a.owner)
+        ? 'every agent of ' + ownerName(a.owner)
+        : 'every agent of group ' + (r.groups || []).filter(inGroup).join(', ')))));
 
   return [
     back, head,
@@ -356,13 +416,17 @@ async function agent(name) {
     granted.length ? table(['Secret', 'Granted for', 'Used on', ''], secretRows) : el('p', { class: 'muted' }, 'None granted.'),
     grant,
     el('h3', {}, 'Network access'),
-    el('label', { class: 'check' }, 'May reach public sites that no secret or rule approves:',
-      accessSelect(a.access, settings.default_access, (e) => put({ access: e.target.value }))),
-    el('p', { class: 'muted' }, 'Private addresses always need an allow rule.'),
+    me.rules
+      ? el('label', { class: 'check' }, 'May reach public sites that no secret or rule approves:',
+        accessSelect(a.access, settings.default_access, (e) => put({ access: e.target.value })))
+      : el('p', {}, `Public sites that no secret or rule approves: ${reach(a.access, settings.default_access)}.`),
+    el('p', { class: 'muted' }, me.rules
+      ? 'Private addresses always need an allow rule.'
+      : 'An administrator decides where your agents may connect.'),
     mine.length ? table(['', 'Destination', '', ''], ruleRows) : el('p', { class: 'muted' }, 'No rules of its own.'),
-    addRule,
+    me.rules ? addRule : null,
     implied.length || inherited.length ? el('details', {},
-      el('summary', {}, `Also applies (${implied.length + inherited.length}): from its secrets and from rules for every agent`),
+      el('summary', {}, `Also applies (${implied.length + inherited.length}): from its secrets, and from rules for every agent or for its owner`),
       table(['', 'Destination', 'Why'], [...implied, ...inherited])) : null,
     el('p', { class: 'muted' }, 'A deny beats everything. An allow passes the connection through untouched.'),
   ];
@@ -492,14 +556,27 @@ function bindingFrom(form) {
   return binding;
 }
 
+// How a secret stands to the person looking at it.
+function standing(s) {
+  if (me.admin) {
+    if (s.owner != null) return ownerName(s.owner);
+    const with_ = [s.shared ? 'every user' : null, ...s.users.map(ownerName), ...s.groups.map((g) => 'group ' + g)]
+      .filter(Boolean);
+    return with_.length ? `system, shared with ${with_.join(', ')}` : 'system';
+  }
+  if (s.mine) return 'yours';
+  return s.held ? 'shared with you' : 'granted to your agent by an administrator';
+}
+
 async function secrets() {
   if (selected) return secret(selected);
   const all = await api('GET', 'secrets');
   const rows = all.map((s) => el('tr', {},
     el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(s.name); } }, s.name)),
+    el('td', {}, standing(s)),
     el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b)))),
     el('td', {}, s.agents.length),
-    el('td', { class: 'actions' }, el('button', { onclick: () => open(s.name) }, 'Edit'))));
+    el('td', { class: 'actions' }, el('button', { onclick: () => open(s.name) }, s.mine ? 'Edit' : 'View'))));
 
   const form = el('form', {
     class: 'add',
@@ -516,9 +593,38 @@ async function secrets() {
     field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
     field('Value (never shown again)', { name: 'value', type: 'password', required: true, autocomplete: 'off' }),
     bindingFields(),
-    el('div', {}, el('button', {}, 'Save secret')));
+    el('div', {}, el('button', {}, 'Save secret')),
+    el('p', { class: 'wide muted' }, me.user
+      ? 'It will be yours: only your agents can be granted it.' +
+        (me.admin ? ' To share it, open it and give it to the system.' : '')
+      : 'It will belong to the system.'));
 
-  return [table(['Secret', 'Injected into', 'Agents', ''], rows), form];
+  return [table(['Secret', me.admin ? 'Owner' : 'Whose', 'Injected into', 'Agents', ''], rows), form];
+}
+
+// Who holds a system secret besides administrators.
+function sharing(s) {
+  const save = (change) => act(() => api('PUT', `secrets/${s.name}/sharing`, change));
+  const toggle = (id, on) => save({ users: on ? [...s.users, id] : s.users.filter((u) => u !== id) });
+  const admitted = people.filter((u) => u.admitted || s.users.includes(u.id));
+  return [
+    el('h3', {}, 'Shared with'),
+    el('p', { class: 'muted' },
+      'Whoever it is shared with may grant it to their own agents. An administrator may grant it to any agent.'),
+    el('label', { class: 'check' },
+      el('input', { type: 'checkbox', checked: s.shared, onchange: (e) => save({ shared: e.target.checked }) }),
+      'Every user'),
+    el('div', { class: 'checks' }, admitted.map((u) => el('label', {},
+      el('input', { type: 'checkbox', checked: s.users.includes(u.id), onchange: (e) => toggle(u.id, e.target.checked) }),
+      u.label)), admitted.length ? null : el('span', { class: 'muted' }, 'No users yet.')),
+    el('form', {
+      class: 'inline',
+      onsubmit: (e) => { e.preventDefault(); save({ groups: list(e.target.elements.groups.value) }); },
+    },
+      el('input', { name: 'groups', value: s.groups.join(', '), autocomplete: 'off',
+        placeholder: 'groups from the sign-in provider, with commas between' }),
+      el('button', {}, 'Save groups')),
+  ];
 }
 
 // One secret: its value can be replaced, and each place it is injected can be
@@ -529,10 +635,31 @@ async function secret(name) {
     selected = null;
     return secrets();
   }
-  const save = (bindings) => act(() => api('PUT', 'secrets/' + s.name, { bindings: bindings() }));
   const back = el('a', { href: '#', onclick: (e) => { e.preventDefault(); selected = null; redraw(); } }, '← All secrets');
+  const granted = [
+    el('h3', {}, `Granted to (${s.agents.length})`),
+    s.agents.length
+      ? el('p', { class: 'mono' }, s.agents.join(', '))
+      : el('p', { class: 'muted' }, 'No agent. Grant it on an agent\'s screen.'),
+  ];
+  if (!s.mine) {
+    // Held or merely granted: it can be looked at and used, not changed.
+    return [
+      back,
+      el('div', { class: 'bar' }, el('h2', { class: 'mono' }, s.name)),
+      el('p', {}, `This secret is ${standing(s)}. Only its owner or an administrator can change it.`),
+      el('h3', {}, `Injected into (${s.bindings.length})`),
+      el('div', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b)))),
+      ...granted,
+    ];
+  }
+  const save = (bindings) => act(() => api('PUT', 'secrets/' + s.name, { bindings: bindings() }));
   const head = el('div', { class: 'bar' },
     el('h2', { class: 'mono' }, s.name),
+    me.admin
+      ? el('label', { class: 'check' }, 'Owner',
+        ownerSelect(s.owner, (owner) => act(() => api('PUT', `secrets/${s.name}/owner`, { owner }))))
+      : null,
     el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete secret ${s.name}? Agents lose it.`) &&
@@ -583,15 +710,22 @@ async function secret(name) {
     bindingFields(),
     el('div', {}, el('button', {}, 'Add')));
 
+  let shared = [];
+  if (me.admin) {
+    shared = s.owner == null ? sharing(s) : [
+      el('h3', {}, 'Shared with'),
+      el('p', { class: 'muted' },
+        `No one: it belongs to ${ownerName(s.owner)}, and only their agents can be granted it. ` +
+        'Give it to the system (Owner, above) to share it with users or groups.'),
+    ];
+  }
   return [
     back, head,
     el('h3', {}, 'Value'), value,
     el('h3', {}, `Injected into (${s.bindings.length})`), ...forms,
     add,
-    el('h3', {}, `Granted to (${s.agents.length})`),
-    s.agents.length
-      ? el('p', { class: 'mono' }, s.agents.join(', '))
-      : el('p', { class: 'muted' }, 'Nobody. Grant it on an agent\'s screen.'),
+    ...shared,
+    ...granted,
   ];
 }
 
@@ -600,22 +734,24 @@ async function rules() {
   const byDefault = el('div', { class: 'setting' },
     el('label', { class: 'check' },
       el('input', {
-        type: 'checkbox', checked: settings.default_access,
+        type: 'checkbox', checked: settings.default_access, disabled: !me.admin,
         onchange: (e) => act(() => api('PUT', 'settings', { default_access: e.target.checked })),
       }),
       el('strong', {}, 'Default access: '),
       'agents may reach any public site, not only the ones a secret or a rule approves.'),
-    el('p', { class: 'muted' },
-      'Each agent follows this unless its own screen says Yes or No. Private addresses always need an allow rule.'));
+    el('p', { class: 'muted' }, me.admin
+      ? 'Each agent follows this unless its own screen says Yes or No. Private addresses always need an allow rule.'
+      : 'Set by an administrator.'));
   const rows = all.map((r) => el('tr', {},
     el('td', {}, r.id),
     el('td', { class: r.action }, r.action),
     el('td', { class: 'mono' }, r.host || r.cidr),
     el('td', {}, r.ports ? r.ports.join(', ') : 'any'),
-    el('td', {}, r.agents ? r.agents.join(', ') : 'every agent'),
-    el('td', { class: 'actions' }, el('button', {
-      class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)),
-    }, 'Delete'))));
+    el('td', {}, scope(r)),
+    me.admin ? el('td', {}, ownerName(r.owner)) : null,
+    el('td', { class: 'actions' }, r.mine
+      ? el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Delete')
+      : el('span', { class: 'muted' }, 'set by an administrator'))));
 
   const form = el('form', {
     class: 'add',
@@ -624,6 +760,8 @@ async function rules() {
       const data = new FormData(e.target);
       const rule = ruleFrom(data);
       if (data.get('agents')) rule.agents = list(data.get('agents'));
+      if (data.getAll('user').length) rule.users = data.getAll('user');
+      if (data.get('groups')) rule.groups = list(data.get('groups'));
       act(async () => { await api('POST', 'rules', rule); e.target.reset(); });
     },
   },
@@ -632,13 +770,60 @@ async function rules() {
       el('option', {}, 'allow'), el('option', {}, 'deny'))),
     field('Host, *.domain or address range', { name: 'target', required: true, placeholder: '10.0.0.0/8' }),
     field('Ports (optional)', { name: 'ports', placeholder: '443, 8443' }),
-    field('Agents (optional)', { name: 'agents', placeholder: 'every agent' }),
+    me.admin
+      ? field('Agents (optional)', { name: 'agents', placeholder: 'every agent' })
+      : field('Your agents', { name: 'agents', required: true, placeholder: 'agent, agent' }),
+    me.admin && people.some((u) => u.admitted)
+      ? el('div', { class: 'wide' }, 'Every agent of: ', el('span', { class: 'checks' },
+        people.filter((u) => u.admitted).map((u) => el('label', {},
+          el('input', { type: 'checkbox', name: 'user', value: u.id }), u.label))))
+      : null,
+    me.admin
+      ? el('label', { class: 'wide' }, 'Every agent of these groups (optional)',
+        el('input', { name: 'groups', autocomplete: 'off',
+          placeholder: 'groups from the sign-in provider, with commas between' }))
+      : null,
     el('div', {}, el('button', {}, 'Add rule')),
     el('p', { class: 'wide muted' },
       'A deny rule beats everything. An allow rule passes the connection through untouched, ' +
-      'and is how a private address is opened.'));
+      'and is how a private address is opened. A user\'s own secret reaches a private address only ' +
+      'when an allow rule covers that user or agent.'));
 
-  return [byDefault, table(['Id', 'Action', 'Target', 'Ports', 'Agents', ''], rows), form];
+  const head = ['Id', 'Action', 'Target', 'Ports', 'Agents', me.admin ? 'Made by' : null, ''];
+  return [
+    byDefault,
+    table(head.filter((h) => h != null), rows),
+    me.rules ? form : el('p', { class: 'muted' }, 'An administrator decides where your agents may connect.'),
+  ];
+}
+
+// Everyone who has signed in. Someone new waits here until they are admitted.
+async function users() {
+  const put = (u, change) => act(() => api('PUT', 'users/' + encodeURIComponent(u.id), change));
+  const rows = people.map((u) => el('tr', {},
+    el('td', {}, u.label, u.label === u.id ? null : el('div', { class: 'muted mono' }, u.id)),
+    el('td', {}, u.groups.join(', ')),
+    el('td', {}, el('input', {
+      type: 'checkbox', checked: u.admitted, onchange: (e) => put(u, { admitted: e.target.checked }),
+    })),
+    el('td', {}, el('input', {
+      type: 'checkbox', checked: u.rules, onchange: (e) => put(u, { rules: e.target.checked }),
+    })),
+    el('td', {}, u.agents),
+    el('td', {}, u.secrets),
+    el('td', {}, new Date(u.seen).toLocaleString()),
+    el('td', { class: 'actions' }, el('button', {
+      class: 'danger',
+      onclick: () => confirm(`Delete ${u.label}, with their ${u.agents} agents and ${u.secrets} secrets?`) &&
+        act(() => api('DELETE', 'users/' + encodeURIComponent(u.id))),
+    }, 'Delete'))));
+  return [
+    el('p', { class: 'muted' },
+      'Someone who signs in for the first time waits here until you admit them. Administrators are named in ' +
+      'the configuration and are always admitted. A user who is no longer admitted cannot sign in; their ' +
+      'agents go on working until they are deleted.'),
+    table(['User', 'Groups', 'Admitted', 'May define network access', 'Agents', 'Secrets', 'Last signed in', ''], rows),
+  ];
 }
 
 function time(t) {

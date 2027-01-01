@@ -225,6 +225,9 @@ pub struct RawSecret {
     pub env: Option<String>,
     #[serde(default, rename = "binding")]
     pub bindings: Vec<RawBinding>,
+    /// Set by the store for a secret that belongs to a user; never read from a file.
+    #[serde(skip)]
+    pub public_only: bool,
 }
 
 /// A binding as written. Also its form in the API and in the store.
@@ -276,6 +279,14 @@ pub struct RawRule {
     pub ports: Option<Vec<u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<String>>,
+    /// Users, by id: the rule is for every agent of theirs. Only in a store, which
+    /// turns it into their agents before the policy is built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<Vec<String>>,
+    /// Groups from the sign-in provider: the rule is for every agent of whoever was
+    /// in one of them at their last sign-in. Only in a store, like `users`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +478,7 @@ fn load_secret(
         name: raw.name,
         value,
         bindings,
+        any_address: !raw.public_only,
     })
 }
 
@@ -637,6 +649,9 @@ fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
         .is_some_and(|p| p.is_empty() || p.contains(&0))
     {
         bail!("ports must list at least one port, and not 0; leave it out for every port");
+    }
+    if raw.users.is_some() || raw.groups.is_some() {
+        bail!("a rule names users or groups only in a store");
     }
     if let Some(agents) = &raw.agents {
         if agents.is_empty() {

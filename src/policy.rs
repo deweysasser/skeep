@@ -52,6 +52,11 @@ pub struct SecretDef {
     pub name: String,
     pub value: Secret,
     pub bindings: Vec<Binding>,
+    /// Whether having it approves an endpoint at a private address. A secret an
+    /// administrator defined does. One a user defined approves public addresses
+    /// only, and needs a rule for anything else, or a user could reach any
+    /// machine on the network by binding a secret to it.
+    pub any_address: bool,
 }
 
 /// Where one secret applies and how it is written into a request.
@@ -184,14 +189,22 @@ impl Policy {
         {
             return Decision::Deny(format!("denied by rule {}", i + 1));
         }
-        if agent.has_binding_for(host, port) {
-            return Decision::Intercept;
-        }
-        if let Some(i) = self
+        let allowed = self
             .rules
             .iter()
-            .position(|r| r.action == Action::Allow && applies(r))
-        {
+            .position(|r| r.action == Action::Allow && applies(r));
+        match agent.binding_for(host, port) {
+            Some(any_address) if any_address || is_public(addr) || allowed.is_some() => {
+                return Decision::Intercept;
+            }
+            Some(_) => {
+                return Decision::Deny(format!(
+                    "{addr} is a private address: the secret for it is a user's, and no rule allows it"
+                ));
+            }
+            None => {}
+        }
+        if let Some(i) = allowed {
             return Decision::Passthrough(Reason::Rule(i));
         }
         if agent.all_access {
@@ -232,7 +245,7 @@ impl Policy {
             return false;
         }
         agent.all_access
-            || agent.has_binding_for(host, port)
+            || agent.binding_for(host, port).is_some()
             || rules.any(|r| r.action == Action::Allow && by_name(r) != Some(false))
     }
 }
@@ -256,11 +269,19 @@ impl Rule {
 }
 
 impl Agent {
-    fn has_binding_for(&self, host: &Host, port: u16) -> bool {
+    /// Whether a secret of this agent is bound to `host:port`, and if so whether one
+    /// of them approves the endpoint wherever it is.
+    fn binding_for(&self, host: &Host, port: u16) -> Option<bool> {
         self.secrets
             .iter()
-            .flat_map(|g| &g.secret.bindings)
-            .any(|b| b.port == port && b.host.matches(host))
+            .filter(|g| {
+                g.secret
+                    .bindings
+                    .iter()
+                    .any(|b| b.port == port && b.host.matches(host))
+            })
+            .map(|g| g.secret.any_address)
+            .reduce(|a, b| a || b)
     }
 
     /// The secrets to inject into a request to `host:port` with this method and path.
@@ -412,6 +433,7 @@ mod tests {
                 prefix: "Bearer ".into(),
                 suffix: String::new(),
             }],
+            any_address: true,
         })
     }
 
@@ -428,6 +450,54 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_users_secret_approves_a_private_address_only_with_a_rule() {
+        let mut mine = secret("s", "printer.lan", 443, None);
+        Arc::get_mut(&mut mine).unwrap().any_address = false;
+        let other = agent("other", false, vec![]);
+        let rule = |agents: Option<&[&str]>| Rule {
+            action: Action::Allow,
+            target: Target::Cidr(Cidr::parse("10.0.0.5/32").unwrap()),
+            ports: None,
+            agents: agents.map(|a| a.iter().map(|a| (*a).to_string()).collect()),
+        };
+        let name = Host::parse("printer.lan").unwrap();
+        let private: IpAddr = "10.0.0.5".parse().unwrap();
+        let elsewhere: IpAddr = "10.0.0.6".parse().unwrap();
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let decide = |rules: Vec<Rule>, addr: IpAddr| {
+            let policy = Policy::new(
+                vec![
+                    agent("bot", false, vec![mine.clone()]),
+                    agent("other", false, vec![]),
+                ],
+                rules,
+            )
+            .unwrap();
+            let bot = policy.agent("bot").unwrap();
+            assert!(policy.could_allow(&bot, &name, 443));
+            policy.decide(&bot, &name, addr, 443)
+        };
+        let _ = other;
+        // Wherever the name points in public is approved by the secret alone.
+        assert_eq!(decide(vec![], public), Decision::Intercept);
+        // A private address needs a rule that covers this agent and that address.
+        assert!(matches!(decide(vec![], private), Decision::Deny(_)));
+        assert!(matches!(
+            decide(vec![rule(Some(&["other"]))], private),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            decide(vec![rule(None)], elsewhere),
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            decide(vec![rule(Some(&["bot"]))], private),
+            Decision::Intercept
+        );
+        assert_eq!(decide(vec![rule(None)], private), Decision::Intercept);
     }
 
     #[test]
@@ -765,6 +835,7 @@ mod tests {
             name: "s".into(),
             value: Secret::new(b"x".to_vec()),
             bindings: secret("s", "a.com", 443, None).bindings.clone(),
+            any_address: true,
         };
         s.bindings[0].methods = Some(vec![Method::GET]);
         let a = agent("a", false, vec![Arc::new(s)]);

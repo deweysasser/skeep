@@ -33,7 +33,7 @@ use crate::oidc::Oidc;
 use crate::policy::Policy;
 use crate::proxy::Shared;
 use crate::secret::{Secret, TokenHash, generate_token};
-use crate::store::{Error, Store};
+use crate::store::{Error, Store, Who};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -66,17 +66,33 @@ pub struct Manage {
 }
 
 struct Session {
-    actor: String,
+    person: Person,
     csrf: Secret,
     expires: Instant,
 }
 
+/// A signed-in person, as their session knows them.
+#[derive(Clone)]
+struct Person {
+    /// The id of their user record.
+    id: String,
+    label: String,
+    /// Whether the configuration names them an administrator.
+    admin: bool,
+}
+
+impl Person {
+    fn who(&self) -> Who {
+        Who::user(format!("user:{}", self.label), self.id.as_str(), self.admin)
+    }
+}
+
 /// Who is calling the API.
 struct Caller {
-    /// The name written to the audit log.
-    actor: String,
-    /// Set for a signed-in person: the key of their session and its CSRF token.
-    session: Option<(String, String)>,
+    who: Who,
+    /// Set for a signed-in person: the key of their session, its CSRF token, and
+    /// who they are.
+    session: Option<(String, String, Person)>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +124,28 @@ struct UpdateAgent {
 #[serde(deny_unknown_fields)]
 struct Settings {
     default_access: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetOwner {
+    /// A user's id; null is the system.
+    owner: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareSecret {
+    shared: Option<bool>,
+    users: Option<Vec<String>>,
+    groups: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateUser {
+    admitted: Option<bool>,
+    rules: Option<bool>,
 }
 
 impl Manage {
@@ -195,7 +233,7 @@ impl Manage {
         // A browser sends the session cookie with any request to this address, even
         // one another site's page made. Only this UI's script can read the CSRF
         // token and put it in a header.
-        if let Some((_, csrf)) = &caller.session
+        if let Some((_, csrf, _)) = &caller.session
             && !matches!(method, Method::GET | Method::HEAD)
         {
             let sent = req.headers().get("x-csrf-token").map(HeaderValue::as_bytes);
@@ -204,23 +242,16 @@ impl Manage {
                     .matches(&Secret::new(sent.to_vec()))
             });
             if !right {
-                tracing::warn!(peer = %peer, actor = caller.actor, "Rejected a change without its CSRF token");
+                tracing::warn!(peer = %peer, actor = caller.who.actor, "Rejected a change without its CSRF token");
                 return finish(error(
                     StatusCode::FORBIDDEN,
                     "the CSRF token is missing or wrong",
                 ));
             }
         }
-        if method == Method::GET && path == "/api/v1/session" {
-            return finish(ok(&json!({
-                "actor": caller.actor,
-                "via": if caller.session.is_some() { "oidc" } else { "token" },
-                "csrf": caller.session.as_ref().map(|(_, csrf)| csrf),
-            })));
-        }
-        let actor = caller.actor;
         let body = Limited::new(req.into_body(), MAX_BODY_BYTES);
         // The body is read only for an authenticated caller, and without the store held.
+        let actor = caller.who.actor.clone();
         let Ok(body) = body
             .collect()
             .await
@@ -237,7 +268,7 @@ impl Manage {
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let reply = self.api(&mut store, &actor, &method, &path, &query, &body);
+            let reply = self.answer(&mut store, &caller, &method, &path, &query, &body);
             if method != Method::GET {
                 tracing::info!(
                     actor, method = %method, path, status = reply.status().as_u16(),
@@ -271,7 +302,7 @@ impl Manage {
             .await
             .ok()??;
             return Some(Caller {
-                actor,
+                who: Who::system(actor),
                 session: None,
             });
         }
@@ -283,10 +314,11 @@ impl Manage {
         sessions.retain(|_, s| s.expires > Instant::now());
         let session = sessions.get(&key)?;
         Some(Caller {
-            actor: session.actor.clone(),
+            who: session.person.who(),
             session: Some((
                 key,
                 String::from_utf8_lossy(session.csrf.expose()).into_owned(),
+                session.person.clone(),
             )),
         })
     }
@@ -335,9 +367,14 @@ impl Manage {
         }
     }
 
-    /// The provider has sent the browser back. Check what it brought, and if it names
-    /// an administrator, start a session.
-    async fn callback(&self, oidc: &Oidc, req: &Request<Incoming>, query: &str) -> Reply {
+    /// The provider has sent the browser back. Check what it brought, record the
+    /// person, and start a session if they have been admitted.
+    async fn callback(
+        self: &Arc<Self>,
+        oidc: &Oidc,
+        req: &Request<Incoming>,
+        query: &str,
+    ) -> Reply {
         let field = |name: &str| {
             query
                 .split('&')
@@ -365,15 +402,23 @@ impl Manage {
             Ok(who) => who,
             Err(why) => return refused(StatusCode::FORBIDDEN, &why),
         };
-        if !oidc.is_admin(&who) {
-            // There is no user model yet: an administrator or nothing.
+        let admin = oidc.is_admin(&who);
+        let label = who.label().to_string();
+        let user = match self.record(&who, admin).await {
+            Ok(user) => user,
+            Err((status, why)) => return refused(status, why),
+        };
+        if !user.admitted {
             tracing::warn!(
                 subject = who.subject,
-                "Refused a sign-in by someone who is not an administrator"
+                "Refused a sign-in by someone who has not been admitted"
             );
             return refused(
                 StatusCode::FORBIDDEN,
-                "you are signed in at the provider, but you are not an administrator of this proxy",
+                &format!(
+                    "you are signed in as {label}, but an administrator has not admitted you \
+                     yet; ask one, then sign in again"
+                ),
             );
         }
         let (Ok(id), Ok(csrf)) = (generate_token(), generate_token()) else {
@@ -382,7 +427,12 @@ impl Manage {
                 "a session could not be made",
             );
         };
-        let actor = format!("user:{}", who.label());
+        let person = Person {
+            id: who.subject.clone(),
+            label,
+            admin,
+        };
+        let actor = person.who().actor;
         {
             let mut sessions = self
                 .sessions
@@ -398,7 +448,7 @@ impl Manage {
             sessions.insert(
                 session_key(&String::from_utf8_lossy(id.expose())),
                 Session {
-                    actor: actor.clone(),
+                    person,
                     csrf,
                     expires: Instant::now() + SESSION_TTL,
                 },
@@ -419,12 +469,45 @@ impl Manage {
         reply
     }
 
+    /// Records a person who has just proved who they are, and says how they stand.
+    async fn record(
+        self: &Arc<Self>,
+        who: &crate::oidc::Identity,
+        admin: bool,
+    ) -> Result<crate::store::UserView, (StatusCode, &'static str)> {
+        let manage = self.clone();
+        let (id, label, groups) = (
+            who.subject.clone(),
+            who.label().to_string(),
+            who.groups.clone(),
+        );
+        let recorded = tokio::task::spawn_blocking(move || {
+            let mut store = manage
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (user, policy) = store.sign_in(&id, &label, admin, &groups)?;
+            // Their groups may have changed what their agents hold.
+            manage.shared.set_policy(policy);
+            anyhow::Ok(user)
+        })
+        .await;
+        match recorded {
+            Ok(Ok(user)) => Ok(user),
+            Ok(Err(e)) => {
+                tracing::warn!(error = format!("{e:#}"), "A sign-in could not be recorded");
+                Err((StatusCode::SERVICE_UNAVAILABLE, "you could not be recorded"))
+            }
+            Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "the store failed")),
+        }
+    }
+
     /// Ends the caller's session. Like any change under a session, it needs the
     /// CSRF token, so that another site cannot sign a person out.
     async fn logout(self: &Arc<Self>, req: &Request<Incoming>) -> Reply {
         let Some(Caller {
-            actor,
-            session: Some((key, csrf)),
+            who: Who { actor, .. },
+            session: Some((key, csrf, _)),
         }) = self.clone().caller(req).await
         else {
             return error(StatusCode::UNAUTHORIZED, "no one is signed in");
@@ -464,10 +547,66 @@ impl Manage {
         reply
     }
 
+    /// Answers one request from a caller who has been authenticated.
+    fn answer(
+        &self,
+        store: &mut Store,
+        caller: &Caller,
+        method: &Method,
+        path: &str,
+        query: &str,
+        body: &[u8],
+    ) -> Reply {
+        let mut rules = true;
+        if let Some((key, csrf, person)) = &caller.session {
+            // A person's standing is read on every request, so that shutting them
+            // out or deleting them takes effect at once.
+            let user = match store.user(&person.id) {
+                Ok(Some(user)) if user.admitted => user,
+                Ok(_) => {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(key);
+                    return error(StatusCode::UNAUTHORIZED, "you are no longer admitted");
+                }
+                Err(e) => {
+                    tracing::error!(error = format!("{e:#}"), "A management request failed");
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the store failed; see the log",
+                    );
+                }
+            };
+            rules = person.admin || user.rules;
+            if path == "/api/v1/session" && method == Method::GET {
+                return ok(&json!({
+                    "actor": caller.who.actor,
+                    "via": "oidc",
+                    "csrf": csrf,
+                    "user": { "id": person.id, "label": person.label },
+                    "admin": person.admin,
+                    "rules": rules,
+                }));
+            }
+        } else if path == "/api/v1/session" && method == Method::GET {
+            // An API token is an administrator and nothing else.
+            return ok(&json!({
+                "actor": caller.who.actor,
+                "via": "token",
+                "csrf": null,
+                "user": null,
+                "admin": true,
+                "rules": rules,
+            }));
+        }
+        self.api(store, &caller.who, method, path, query, body)
+    }
+
     fn api(
         &self,
         store: &mut Store,
-        actor: &str,
+        who: &Who,
         method: &Method,
         path: &str,
         query: &str,
@@ -494,66 +633,54 @@ impl Manage {
             u32::try_from(limit.unwrap_or(100).clamp(1, i64::from(MAX_LIST))).unwrap_or(100);
 
         let result: Result<Reply, Error> = match (method.as_str(), parts.as_slice()) {
-            ("GET", ["status"]) => self.status(store),
-            ("GET", ["secrets"]) => store.secrets().map(|v| ok(&v)).map_err(Error::from),
+            ("GET", ["status"]) => self.status(store, who),
+            ("GET", ["secrets"]) => store.secrets(who).map(|v| ok(&v)).map_err(Error::from),
             ("PUT", ["secrets", name]) => parse::<PutSecret>(body).and_then(|input| {
-                let policy = store.put_secret(
-                    actor,
+                let policy =
+                    store.put_secret(who, name, input.value.as_ref(), input.bindings.as_deref())?;
+                Ok(self.apply(policy, &json!({ "name": name })))
+            }),
+            ("PUT", ["secrets", name, "sharing"]) => parse::<ShareSecret>(body).and_then(|input| {
+                let policy = store.share_secret(
+                    who,
                     name,
-                    input.value.as_ref(),
-                    input.bindings.as_deref(),
+                    input.shared,
+                    input.users.as_deref(),
+                    input.groups.as_deref(),
                 )?;
                 Ok(self.apply(policy, &json!({ "name": name })))
             }),
+            ("PUT", ["secrets", name, "owner"]) => parse::<SetOwner>(body).and_then(|input| {
+                let policy = store.set_secret_owner(who, name, input.owner.as_deref())?;
+                Ok(self.apply(policy, &json!({ "name": name })))
+            }),
             ("DELETE", ["secrets", name]) => store
-                .delete_secret(actor, name)
+                .delete_secret(who, name)
                 .map(|policy| self.apply(policy, &json!({}))),
-            ("GET", ["agents"]) => store.agents().map(|v| ok(&v)).map_err(Error::from),
+            ("GET", ["agents"]) => store.agents(who).map(|v| ok(&v)).map_err(Error::from),
             ("POST", ["agents"]) => parse::<CreateAgent>(body).and_then(|input| {
                 let (token, policy) =
-                    store.create_agent(actor, &input.name, input.access, &input.secrets)?;
+                    store.create_agent(who, &input.name, input.access, &input.secrets)?;
                 let mut reply = self.apply(policy, &self.credentials(&input.name, &token));
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
             ("PUT", ["agents", name]) => parse::<UpdateAgent>(body).and_then(|input| {
                 let policy =
-                    store.update_agent(actor, name, input.access, input.secrets.as_deref())?;
+                    store.update_agent(who, name, input.access, input.secrets.as_deref())?;
+                Ok(self.apply(policy, &json!({ "name": name })))
+            }),
+            ("PUT", ["agents", name, "owner"]) => parse::<SetOwner>(body).and_then(|input| {
+                let policy = store.set_agent_owner(who, name, input.owner.as_deref())?;
                 Ok(self.apply(policy, &json!({ "name": name })))
             }),
             ("POST", ["agents", name, "token"]) => store
-                .rotate_agent_token(actor, name)
+                .rotate_agent_token(who, name)
                 .map(|(token, policy)| self.apply(policy, &self.credentials(name, &token))),
             ("DELETE", ["agents", name]) => store
-                .delete_agent(actor, name)
+                .delete_agent(who, name)
                 .map(|policy| self.apply(policy, &json!({}))),
-            ("GET", ["settings"]) => store
-                .default_access()
-                .map(|on| ok(&json!({ "default_access": on })))
-                .map_err(Error::from),
-            ("PUT", ["settings"]) => parse::<Settings>(body).and_then(|input| {
-                let policy = store.set_default_access(actor, input.default_access)?;
-                Ok(self.apply(policy, &json!({ "default_access": input.default_access })))
-            }),
-            ("GET", ["rules"]) => store.rules().map(|v| ok(&v)).map_err(Error::from),
-            ("POST", ["rules"]) => parse::<RawRule>(body).and_then(|rule| {
-                let (id, policy) = store.add_rule(actor, &rule)?;
-                let mut reply = self.apply(policy, &json!({ "id": id }));
-                *reply.status_mut() = StatusCode::CREATED;
-                Ok(reply)
-            }),
-            ("DELETE", ["rules", id]) => match id.parse::<i64>() {
-                Ok(id) => store
-                    .delete_rule(actor, id)
-                    .map(|policy| self.apply(policy, &json!({}))),
-                Err(_) => Err(Error::NotFound("that rule".into())),
-            },
-            ("GET", ["audit"]) => store
-                .audit(limit, before)
-                .map(|v| ok(&v))
-                .map_err(Error::from),
-            ("GET", ["activity"]) => Ok(ok(&self.shared.activity(limit as usize))),
-            _ => Err(Error::NotFound("that path and method".into())),
+            _ => self.more(store, who, method, &parts, body, (limit, before)),
         };
 
         result.unwrap_or_else(|e| match e {
@@ -562,6 +689,7 @@ impl Manage {
             }
             Error::Exists(what) => error(StatusCode::CONFLICT, &format!("{what} already exists")),
             Error::Invalid(why) => error(StatusCode::BAD_REQUEST, &why),
+            Error::Forbidden(why) => error(StatusCode::FORBIDDEN, &why),
             Error::Internal(e) => {
                 tracing::error!(error = format!("{e:#}"), "A management request failed");
                 error(
@@ -572,6 +700,57 @@ impl Manage {
         })
     }
 
+    /// The routes for users, settings, rules and the two logs.
+    fn more(
+        &self,
+        store: &mut Store,
+        who: &Who,
+        method: &Method,
+        parts: &[&str],
+        body: &[u8],
+        (limit, before): (u32, Option<i64>),
+    ) -> Result<Reply, Error> {
+        // A user's id is whatever the provider made it, so it arrives encoded.
+        let id =
+            |part: &str| percent_decode(part).ok_or_else(|| Error::NotFound("that user".into()));
+        match (method.as_str(), parts) {
+            ("GET", ["users"]) => store.users(who).map(|v| ok(&v)),
+            ("PUT", ["users", user]) => parse::<UpdateUser>(body).and_then(|input| {
+                let user = id(user)?;
+                let policy = store.update_user(who, &user, input.admitted, input.rules)?;
+                Ok(self.apply(policy, &json!({ "id": user })))
+            }),
+            ("DELETE", ["users", user]) => id(user).and_then(|user| {
+                let policy = store.delete_user(who, &user)?;
+                Ok(self.apply(policy, &json!({})))
+            }),
+            ("GET", ["settings"]) => store
+                .default_access()
+                .map(|on| ok(&json!({ "default_access": on })))
+                .map_err(Error::from),
+            ("PUT", ["settings"]) => parse::<Settings>(body).and_then(|input| {
+                let policy = store.set_default_access(who, input.default_access)?;
+                Ok(self.apply(policy, &json!({ "default_access": input.default_access })))
+            }),
+            ("GET", ["rules"]) => store.rules(who).map(|v| ok(&v)).map_err(Error::from),
+            ("POST", ["rules"]) => parse::<RawRule>(body).and_then(|rule| {
+                let (id, policy) = store.add_rule(who, &rule)?;
+                let mut reply = self.apply(policy, &json!({ "id": id }));
+                *reply.status_mut() = StatusCode::CREATED;
+                Ok(reply)
+            }),
+            ("DELETE", ["rules", id]) => match id.parse::<i64>() {
+                Ok(id) => store
+                    .delete_rule(who, id)
+                    .map(|policy| self.apply(policy, &json!({}))),
+                Err(_) => Err(Error::NotFound("that rule".into())),
+            },
+            ("GET", ["audit"]) => store.audit(who, limit, before).map(|v| ok(&v)),
+            ("GET", ["activity"]) => self.activity(store, who, limit as usize),
+            _ => Err(Error::NotFound("that path and method".into())),
+        }
+    }
+
     /// Puts a committed change into force and answers with `body`.
     ///
     /// The store lock is still held, so policies reach the proxy in commit order.
@@ -580,15 +759,32 @@ impl Manage {
         ok(body)
     }
 
-    fn status(&self, store: &Store) -> Result<Reply, Error> {
+    fn status(&self, store: &Store, who: &Who) -> Result<Reply, Error> {
         Ok(ok(&json!({
             "version": crate::VERSION,
             "proxy": format!("http://{}", self.proxy),
             "ca": "/ca.pem",
-            "agents": store.agents()?.len(),
-            "secrets": store.secrets()?.len(),
-            "rules": store.rules()?.len(),
+            "agents": store.agents(who)?.len(),
+            "secrets": store.secrets(who)?.len(),
+            "rules": store.rules(who)?.len(),
         })))
+    }
+
+    /// What the proxy has just done: all of it for an administrator, and for a user
+    /// what their own agents did.
+    fn activity(&self, store: &Store, who: &Who, limit: usize) -> Result<Reply, Error> {
+        if who.user.is_none() {
+            return Ok(ok(&self.shared.activity(limit)));
+        }
+        let own: Vec<String> = store.agents(who)?.into_iter().map(|a| a.name).collect();
+        let events: Vec<_> = self
+            .shared
+            .activity(MAX_LIST as usize)
+            .into_iter()
+            .filter(|e| own.contains(&e.agent))
+            .take(limit)
+            .collect();
+        Ok(ok(&events))
     }
 
     /// What a new agent needs. This is the one place an agent token is written out.

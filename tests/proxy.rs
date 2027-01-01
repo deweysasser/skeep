@@ -974,7 +974,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     let now = jiff_now();
     let claims = |nonce: &str, email: &str| {
         json!({
-            "iss": idp.issuer, "aud": "skeep", "sub": "subject-1", "exp": now + 300,
+            "iss": idp.issuer, "aud": "skeep", "sub": format!("sub|{email}"), "exp": now + 300,
             "nonce": nonce, "email": email, "email_verified": true,
         })
     };
@@ -1089,12 +1089,108 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         .unwrap();
     assert!(audit.contains("user:boss@example.com"), "{audit}");
 
-    // Someone the provider knows, but who is not an administrator, gets nothing.
-    let (to, cookie) = begin().await;
-    *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "guest@example.com");
-    let response = callback(field(&to, "state").unwrap(), Some(cookie)).await;
+    // Someone the provider knows, but whom no administrator has admitted, waits.
+    let sign_in = |email: &'static str| {
+        let (begin, callback, idp) = (&begin, &callback, &idp);
+        async move {
+            let (to, cookie) = begin().await;
+            *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), email);
+            callback(field(&to, "state").unwrap(), Some(cookie)).await
+        }
+    };
+    let response = sign_in("guest@example.com").await;
     assert_eq!(response.status(), 403);
     assert!(set_cookie(&response, "skeep_session").is_none());
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("has not admitted you")
+    );
+
+    // The administrator admits them. Their id is the provider's, odd characters and all.
+    let users: serde_json::Value = with(http.get(format!("{base}/api/v1/users")))
+        .send()
+        .await
+        .unwrap()
+        .json_value()
+        .await;
+    let guest = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["label"] == "guest@example.com")
+        .unwrap();
+    assert_eq!(guest["id"], "sub|guest@example.com");
+    assert_eq!(guest["admitted"], false);
+    let admit = with(http.put(format!("{base}/api/v1/users/sub%7Cguest%40example.com")))
+        .header("x-csrf-token", &csrf)
+        .body(r#"{"admitted":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admit.status(), 200);
+
+    // Now they get a session, in which they are a user and nothing more: they see
+    // none of the administrator's agents, and make their own.
+    let response = sign_in("guest@example.com").await;
+    assert_eq!(response.status(), 302);
+    let (guest_session, _) = set_cookie(&response, "skeep_session").unwrap();
+    let as_guest = |request: reqwest::RequestBuilder| {
+        request.header("cookie", format!("skeep_session={guest_session}"))
+    };
+    let me: serde_json::Value = as_guest(http.get(format!("{base}/api/v1/session")))
+        .send()
+        .await
+        .unwrap()
+        .json_value()
+        .await;
+    assert_eq!(me["admin"], false);
+    assert_eq!(me["rules"], false);
+    let guest_csrf = me["csrf"].as_str().unwrap().to_string();
+    let get = |path: &'static str| {
+        let request = as_guest(http.get(format!("{base}/api/v1/{path}")));
+        async move { request.send().await.unwrap() }
+    };
+    assert_eq!(get("agents").await.text().await.unwrap(), "[]");
+    assert_eq!(get("users").await.status(), 403);
+    assert_eq!(get("audit").await.status(), 403);
+    let taken = as_guest(http.post(format!("{base}/api/v1/agents")))
+        .header("x-csrf-token", &guest_csrf)
+        .body(r#"{"name":"bot"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(taken.status(), 409);
+    let made = as_guest(http.post(format!("{base}/api/v1/agents")))
+        .header("x-csrf-token", &guest_csrf)
+        .body(r#"{"name":"guest-bot"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let mine = get("agents").await.text().await.unwrap();
+    assert!(
+        mine.contains("guest-bot") && !mine.contains(r#""bot""#),
+        "{mine}"
+    );
+    let touch = as_guest(http.delete(format!("{base}/api/v1/agents/bot")))
+        .header("x-csrf-token", &guest_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(touch.status(), 404);
+
+    // Shut out, their session ends with their next request.
+    let shut = with(http.put(format!("{base}/api/v1/users/sub%7Cguest%40example.com")))
+        .header("x-csrf-token", &csrf)
+        .body(r#"{"admitted":false}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shut.status(), 200);
+    assert_eq!(get("agents").await.status(), 401);
 
     // A token made for an earlier sign-in does not answer a later one.
     let (to, cookie) = begin().await;

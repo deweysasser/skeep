@@ -6,8 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, configured from one TOML file. A first cut
 of steps 2 and 3 is built: with `[store]` in the configuration, agents, secrets and rules live in SQLite and are
-managed through an HTTP API, CLI commands and a web UI. People sign in to the UI with OIDC (`[oidc]`); whoever signs
-in is an administrator or is refused, for there is no user model yet. Programs use the one API token. `README.md` lists what works and what does not.
+managed through an HTTP API, CLI commands and a web UI. People sign in to the UI with OIDC (`[oidc]`) and are users:
+each owns what they make, an administrator sees everything, and what predates users or is made with the API token
+belongs to the system. Programs use the one API token, which is an administrator. `README.md` lists what works and what does not.
 
 Rust, started from the `deweysasser/rust-program` template (git remote `template`). Keep the template's behaviour (CLI
 and logging flags, metrics, Makefile targets, CI, image, release process); adding to it is fine, changing or removing
@@ -53,6 +54,9 @@ The proxy is layered so that every decision is a pure function that can be teste
 - **`store.rs`**: SQLite. Every change is one transaction that ends by building the whole policy; an invalid result
   rolls back. Secret values are sealed (AES-256-GCM, key derived from `master.key`, the secret's name as associated
   data) and leave the store only inside a `Policy`.
+  Every read and change takes a `Who` and is judged there and nowhere else: a user sees and changes their own, a
+  system secret is held by those it is shared with (`held_by`), and `prune_grants` runs in every change so that no
+  agent of a user keeps a secret its owner stopped holding, unless an administrator granted it.
 - **`manage.rs`**: the management API (`/api/v1/`) and the static UI in `src/ui/`. A caller is an API token
   (`Authorization: Bearer`) or an OIDC session (cookie, plus `X-CSRF-Token` on anything but `GET`); sessions live in
   memory. `/auth/login`, `/auth/callback`, `/auth/logout` are here. After a change commits it calls

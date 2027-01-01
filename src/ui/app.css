@@ -57,9 +57,11 @@ details summary { cursor: pointer; margin: .6rem 0; }
 td a { color: var(--accent); }
 form.add + form.add { margin-top: .6rem; }
 form.add .checks label { display: flex; font-size: 14px; }
-form.inline input[name=value] { flex: 1; min-width: 14rem; max-width: 28rem; }
+form.inline input[name=value], form.inline input[name=groups] { flex: 1; min-width: 14rem; max-width: 28rem; }
 .methods { display: inline-flex; gap: .3rem .8rem; align-items: center; flex-wrap: wrap; }
 .methods label, form.add .methods label { display: flex; gap: .3rem; align-items: center; font-size: 14px; }
 .methods input[name=other] { width: 11rem; }
 .setting { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .8rem; margin-bottom: 1rem; }
 .setting p { margin: .2rem 0 .3rem; }
+.bar label.check { margin: 0; }
+td .muted.mono { font-size: 12px; }

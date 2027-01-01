@@ -107,8 +107,29 @@ admins = ["you@example.com"]                # subjects, or email addresses the p
 admin_group = "skeep-admins"                 # and/or a group from the `groups` claim
 ```
 
-Register `<public_url>/auth/callback` as the redirect address at the provider. There is no user model yet: someone
-who signs in and is not an administrator is refused. A session lasts 12 hours and does not survive a restart. Without
+Register `<public_url>/auth/callback` as the redirect address at the provider. A session lasts 12 hours and does
+not survive a restart.
+
+Whoever signs in is a user. Someone new waits until an administrator admits them on the Users page; the
+administrators named in `[oidc]` are always admitted.
+
+- **Ownership.** An agent, a secret or a rule belongs to the user who made it. What an API token makes, and
+  everything from before there were users, belongs to the system. A user sees and changes only their own.
+- **Administrators** are users too: what they make is theirs. They also see and may change everything, and may
+  give an agent or a secret to another owner, including the system.
+- **Sharing.** Only a system secret is shared: with every user, with named users, or with groups from the
+  provider's `groups` claim (as of the person's last sign-in). Whoever it is shared with may grant it to their own
+  agents, and cannot change it. Take it back and it leaves their agents at once.
+- **Administrator grants.** An administrator may grant any secret to any agent. Such a grant stays whatever the
+  agent's owner holds; the owner may withdraw it, and cannot widen it or put it back.
+- **A user's secret and private addresses.** A secret approves its own endpoint. One that belongs to the system
+  does so wherever the endpoint is. One that belongs to a user does so for public addresses only; for a private
+  address an allow rule must also cover the agent. An administrator's rule can be for a user or for a group from the provider (every agent of
+  theirs, now and later; group membership is as of each person's last sign-in), so "let Ann reach 10.0.0.5" lets her bind a secret to that machine and no other.
+- **Network access.** A user decides where their agents connect (rules for their own agents, and the yes/no/default
+  choice) only when an administrator has allowed them to. Rules for every agent are an administrator's.
+- A user who is no longer admitted cannot sign in, and their session ends at their next request; their agents go
+  on working until they are deleted. Deleting a user deletes their agents, secrets and rules. Without
 `[oidc]`, or to get in before it works, `skeep ui` prints a link that opens the UI signed in with the API token.
 
 ```bash
@@ -131,7 +152,7 @@ A secret's binding and a grant each name the methods they cover: `read` (`GET`, 
 and `POST`, `PUT`, `PATCH`, `DELETE`), single methods, or any mix, as in `github:read,DELETE`. Leaving them out means
 every method. The secret is injected only on a method that both the binding and the grant allow.
 
-Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, `agents`, `rules`, `settings`, `activity`,
+Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, `agents`, `rules`, `users`, `settings`, `activity`,
 `audit`, `session`) with `Authorization: Bearer <token>`, or with the session cookie of a signed-in person plus,
 for any change, the session's CSRF token in `X-CSRF-Token`; the UI uses nothing else. `audit` gives at most 1000
 changes at a time and takes `before=<id>` for older ones. No answer contains a secret value. An agent

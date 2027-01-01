@@ -25,11 +25,34 @@ use crate::policy::Policy;
 use crate::secret::{Secret, TokenHash, generate_token};
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS user_ (
+    id       TEXT PRIMARY KEY,
+    label    TEXT NOT NULL,
+    admitted INTEGER NOT NULL,
+    rules    INTEGER NOT NULL,
+    created  TEXT NOT NULL,
+    seen     TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS secret (
     name    TEXT PRIMARY KEY,
     nonce   BLOB NOT NULL,
     sealed  BLOB NOT NULL,
     created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_group (
+    user TEXT NOT NULL REFERENCES user_(id) ON DELETE CASCADE,
+    grp  TEXT NOT NULL,
+    PRIMARY KEY (user, grp)
+);
+CREATE TABLE IF NOT EXISTS secret_group (
+    secret TEXT NOT NULL REFERENCES secret(name) ON DELETE CASCADE,
+    grp    TEXT NOT NULL,
+    PRIMARY KEY (secret, grp)
+);
+CREATE TABLE IF NOT EXISTS secret_user (
+    secret TEXT NOT NULL REFERENCES secret(name) ON DELETE CASCADE,
+    user   TEXT NOT NULL REFERENCES user_(id) ON DELETE CASCADE,
+    PRIMARY KEY (secret, user)
 );
 CREATE TABLE IF NOT EXISTS binding (
     id     INTEGER PRIMARY KEY,
@@ -46,6 +69,7 @@ CREATE TABLE IF NOT EXISTS grant_ (
     agent  TEXT NOT NULL REFERENCES agent(name) ON DELETE CASCADE,
     secret TEXT NOT NULL REFERENCES secret(name) ON DELETE CASCADE,
     access TEXT NOT NULL DEFAULT '*',
+    by_admin INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (agent, secret)
 );
 CREATE TABLE IF NOT EXISTS rule (
@@ -71,6 +95,16 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 ";
 
+/// How an owner column is declared. Null is the system.
+const OWNER: &str = "TEXT REFERENCES user_(id) ON DELETE CASCADE";
+
+/// People who signed in and were never admitted. Anyone the provider knows can
+/// become one, so this bounds what strangers can add to the store.
+const MAX_WAITING: i64 = 256;
+/// Groups kept for one user, or one secret, and the longest name of one.
+const MAX_GROUPS: usize = 64;
+const MAX_GROUP_BYTES: usize = 128;
+
 /// File names inside the store directory.
 const DATABASE: &str = "skeep.db";
 const MASTER_KEY: &str = "master.key";
@@ -86,6 +120,8 @@ pub enum Error {
     Exists(String),
     /// The change is not valid; the text says why and holds no secret value.
     Invalid(String),
+    /// The caller may not do this.
+    Forbidden(String),
     /// The store itself failed.
     Internal(anyhow::Error),
 }
@@ -102,13 +138,108 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+/// Who is asking. Every read and every change is judged against this, here and
+/// nowhere else.
+#[derive(Debug, Clone)]
+pub struct Who {
+    /// The name written to the audit log.
+    pub actor: String,
+    /// The user, by id. What they make belongs to them. `None` is a program with an
+    /// API token, and what it makes belongs to the system.
+    pub user: Option<String>,
+    /// An administrator sees and may change everything.
+    pub admin: bool,
+}
+
+impl Who {
+    /// A program holding an API token.
+    #[must_use]
+    pub fn system(actor: impl Into<String>) -> Self {
+        Self {
+            actor: actor.into(),
+            user: None,
+            admin: true,
+        }
+    }
+
+    /// A person. An administrator is a user too, and owns what they make.
+    #[must_use]
+    pub fn user(actor: impl Into<String>, id: impl Into<String>, admin: bool) -> Self {
+        Self {
+            actor: actor.into(),
+            user: Some(id.into()),
+            admin,
+        }
+    }
+
+    fn is_admin(&self) -> bool {
+        self.admin
+    }
+
+    /// Whose things the caller sees: everyone's (`None`) for an administrator.
+    fn scope(&self) -> Option<&str> {
+        if self.admin {
+            None
+        } else {
+            self.user.as_deref()
+        }
+    }
+
+    /// Whether something with this owner is the caller's to change.
+    fn owns(&self, owner: Option<&str>) -> bool {
+        self.admin || (self.user.is_some() && self.user.as_deref() == owner)
+    }
+
+    fn admin_only(&self, what: &str) -> Result<(), Error> {
+        if self.admin {
+            Ok(())
+        } else {
+            Err(Error::Forbidden(format!(
+                "only an administrator may {what}"
+            )))
+        }
+    }
+}
+
+/// A person who has signed in.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserView {
+    /// The subject the provider gives them; it never changes.
+    pub id: String,
+    /// Their email address when the provider vouches for it, else the subject.
+    pub label: String,
+    /// Whether an administrator has let them in.
+    pub admitted: bool,
+    /// Whether they may define network rules for their own agents.
+    pub rules: bool,
+    /// The groups the provider put them in when they last signed in.
+    pub groups: Vec<String>,
+    pub created: String,
+    pub seen: String,
+    pub agents: i64,
+    pub secrets: i64,
+}
+
 /// A secret as the API shows it: everything but the value.
 #[derive(Debug, Serialize)]
 pub struct SecretView {
     pub name: String,
     pub created: String,
+    /// The user it belongs to; `None` is the system.
+    pub owner: Option<String>,
+    /// Whether the caller may change it.
+    pub mine: bool,
+    /// Whether the caller may grant it to their agents. A user also sees, without
+    /// holding them, secrets an administrator granted to their agents.
+    pub held: bool,
+    /// A system secret every user holds.
+    pub shared: bool,
+    /// The users and the provider's groups a system secret is shared with. Shown
+    /// to an administrator only.
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
     pub bindings: Vec<RawBinding>,
-    /// Agents granted this secret.
+    /// Agents granted this secret, of those the caller can see.
     pub agents: Vec<String>,
 }
 
@@ -117,6 +248,8 @@ pub struct SecretView {
 pub struct AgentView {
     pub name: String,
     pub created: String,
+    /// The user it belongs to; `None` is the system.
+    pub owner: Option<String>,
     pub access: Access,
     pub secrets: Vec<String>,
 }
@@ -125,6 +258,10 @@ pub struct AgentView {
 #[derive(Debug, Serialize)]
 pub struct RuleView {
     pub id: i64,
+    /// The user who made it; `None` is the system.
+    pub owner: Option<String>,
+    /// Whether the caller may delete it.
+    pub mine: bool,
     #[serde(flatten)]
     pub rule: RawRule,
 }
@@ -163,12 +300,25 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
-        // A store made before a grant could name methods: every grant in it was for all.
-        let has_access = db
-            .prepare("SELECT 1 FROM pragma_table_info('grant_') WHERE name = 'access'")?
-            .exists([])?;
-        if !has_access {
-            db.execute_batch("ALTER TABLE grant_ ADD COLUMN access TEXT NOT NULL DEFAULT '*'")?;
+        // Columns added since the first stores were made. A grant from before it
+        // could name methods was for all of them. An owner that is null is the
+        // system, which is what everything from before there were users belongs to.
+        for (table, column, declaration) in [
+            ("grant_", "access", "TEXT NOT NULL DEFAULT '*'"),
+            ("grant_", "by_admin", "INTEGER NOT NULL DEFAULT 0"),
+            ("agent", "owner", OWNER),
+            ("secret", "owner", OWNER),
+            ("secret", "shared", "INTEGER NOT NULL DEFAULT 0"),
+            ("rule", "owner", OWNER),
+        ] {
+            let has = db
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+                .exists(params![table, column])?;
+            if !has {
+                db.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+                ))?;
+            }
         }
         let mut store = Self {
             db,
@@ -243,7 +393,7 @@ impl Store {
     /// commits. On any failure nothing is changed.
     fn change<T>(
         &mut self,
-        actor: &str,
+        who: &Who,
         action: &str,
         target: &str,
         detail: &str,
@@ -251,10 +401,11 @@ impl Store {
     ) -> Result<(T, Policy), Error> {
         let tx = self.db.transaction()?;
         let value = change(&tx, &self.key)?;
+        prune_grants(&tx)?;
         let policy = load_policy(&tx, &self.key).map_err(|e| Error::Invalid(format!("{e:#}")))?;
         tx.execute(
             "INSERT INTO audit (time, actor, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now(), actor, action, target, detail],
+            params![now(), who.actor, action, target, detail],
         )?;
         tx.commit()?;
         Ok((value, policy))
@@ -268,7 +419,7 @@ impl Store {
     /// See [`Error`].
     pub fn put_secret(
         &mut self,
-        actor: &str,
+        who: &Who,
         name: &str,
         value: Option<&Secret>,
         bindings: Option<&[RawBinding]>,
@@ -278,8 +429,19 @@ impl Store {
             if value.is_some() { "set" } else { "kept" },
             bindings.map_or("kept".to_string(), |b| b.len().to_string())
         );
-        let ((), policy) = self.change(actor, "put secret", name, &detail, |tx, key| {
-            let exists = exists(tx, "secret", name)?;
+        let ((), policy) = self.change(who, "put secret", name, &detail, |tx, key| {
+            let exists = match owner_of(tx, "secret", name)? {
+                None => false,
+                Some(Owner(owner)) if who.owns(owner.as_deref()) => true,
+                // A user who only holds it may grant it, not change it. One who
+                // cannot see it learns only that the name is taken.
+                Some(_) if holds(tx, who, name)? => {
+                    return Err(Error::Forbidden(format!(
+                        "secret {name:?} is not yours to change"
+                    )));
+                }
+                Some(_) => return Err(Error::Exists(format!("secret {name:?}"))),
+            };
             match (exists, value) {
                 (false, None) => {
                     return Err(Error::Invalid("a new secret needs a value".into()));
@@ -287,8 +449,9 @@ impl Store {
                 (false, Some(value)) => {
                     let (nonce, sealed) = seal(key, name, value)?;
                     tx.execute(
-                        "INSERT INTO secret (name, nonce, sealed, created) VALUES (?1, ?2, ?3, ?4)",
-                        params![name, nonce, sealed, now()],
+                        "INSERT INTO secret (name, nonce, sealed, created, owner) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![name, nonce, sealed, now(), who.user],
                     )?;
                 }
                 (true, Some(value)) => {
@@ -323,12 +486,19 @@ impl Store {
     /// # Errors
     ///
     /// See [`Error`].
-    pub fn delete_secret(&mut self, actor: &str, name: &str) -> Result<Policy, Error> {
-        let ((), policy) = self.change(actor, "delete secret", name, "", |tx, _| {
-            match tx.execute("DELETE FROM secret WHERE name = ?1", params![name])? {
-                0 => Err(Error::NotFound(format!("secret {name:?}"))),
-                _ => Ok(()),
+    pub fn delete_secret(&mut self, who: &Who, name: &str) -> Result<Policy, Error> {
+        let ((), policy) = self.change(who, "delete secret", name, "", |tx, _| {
+            match owner_of(tx, "secret", name)? {
+                Some(Owner(owner)) if who.owns(owner.as_deref()) => {}
+                Some(_) if holds(tx, who, name)? => {
+                    return Err(Error::Forbidden(format!(
+                        "secret {name:?} is not yours to delete"
+                    )));
+                }
+                _ => return Err(Error::NotFound(format!("secret {name:?}"))),
             }
+            tx.execute("DELETE FROM secret WHERE name = ?1", params![name])?;
+            Ok(())
         })?;
         Ok(policy)
     }
@@ -341,28 +511,32 @@ impl Store {
     /// See [`Error`].
     pub fn create_agent(
         &mut self,
-        actor: &str,
+        who: &Who,
         name: &str,
         access: Access,
         secrets: &[String],
     ) -> Result<(Secret, Policy), Error> {
         let detail = grant_detail(Some(access), Some(secrets));
-        self.change(actor, "create agent", name, &detail, |tx, _| {
+        self.change(who, "create agent", name, &detail, |tx, _| {
             if exists(tx, "agent", name)? {
                 return Err(Error::Exists(format!("agent {name:?}")));
             }
+            if access != Access::Default {
+                may_define_rules(tx, who)?;
+            }
             let token = generate_token()?;
             tx.execute(
-                "INSERT INTO agent (name, token_sha256, all_access, created) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO agent (name, token_sha256, all_access, created, owner) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     name,
                     TokenHash::of(&token).to_hex(),
                     access_code(access),
-                    now()
+                    now(),
+                    who.user
                 ],
             )?;
-            set_grants(tx, name, secrets)?;
+            set_grants(tx, who, name, secrets)?;
             Ok(token)
         })
     }
@@ -375,24 +549,23 @@ impl Store {
     /// See [`Error`].
     pub fn update_agent(
         &mut self,
-        actor: &str,
+        who: &Who,
         name: &str,
         access: Option<Access>,
         secrets: Option<&[String]>,
     ) -> Result<Policy, Error> {
         let detail = grant_detail(access, secrets);
-        let ((), policy) = self.change(actor, "update agent", name, &detail, |tx, _| {
-            if !exists(tx, "agent", name)? {
-                return Err(Error::NotFound(format!("agent {name:?}")));
-            }
+        let ((), policy) = self.change(who, "update agent", name, &detail, |tx, _| {
+            own_agent(tx, who, name)?;
             if let Some(access) = access {
+                may_define_rules(tx, who)?;
                 tx.execute(
                     "UPDATE agent SET all_access = ?2 WHERE name = ?1",
                     params![name, access_code(access)],
                 )?;
             }
             if let Some(secrets) = secrets {
-                set_grants(tx, name, secrets)?;
+                set_grants(tx, who, name, secrets)?;
             }
             Ok(())
         })?;
@@ -404,12 +577,9 @@ impl Store {
     /// # Errors
     ///
     /// See [`Error`].
-    pub fn rotate_agent_token(
-        &mut self,
-        actor: &str,
-        name: &str,
-    ) -> Result<(Secret, Policy), Error> {
-        self.change(actor, "rotate agent token", name, "", |tx, _| {
+    pub fn rotate_agent_token(&mut self, who: &Who, name: &str) -> Result<(Secret, Policy), Error> {
+        self.change(who, "rotate agent token", name, "", |tx, _| {
+            own_agent(tx, who, name)?;
             let token = generate_token()?;
             let changed = tx.execute(
                 "UPDATE agent SET token_sha256 = ?2 WHERE name = ?1",
@@ -436,13 +606,14 @@ impl Store {
     /// # Errors
     ///
     /// See [`Error`].
-    pub fn set_default_access(&mut self, actor: &str, on: bool) -> Result<Policy, Error> {
+    pub fn set_default_access(&mut self, who: &Who, on: bool) -> Result<Policy, Error> {
         let detail = if on {
             "any public address"
         } else {
             "approved endpoints only"
         };
-        let ((), policy) = self.change(actor, "set default access", "", detail, |tx, _| {
+        who.admin_only("set the default access")?;
+        let ((), policy) = self.change(who, "set default access", "", detail, |tx, _| {
             tx.execute(
                 "INSERT INTO setting (key, value) VALUES (?1, ?2) \
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -458,36 +629,10 @@ impl Store {
     /// # Errors
     ///
     /// See [`Error`].
-    pub fn delete_agent(&mut self, actor: &str, name: &str) -> Result<Policy, Error> {
-        let ((), policy) = self.change(actor, "delete agent", name, "", |tx, _| {
-            if tx.execute("DELETE FROM agent WHERE name = ?1", params![name])? == 0 {
-                return Err(Error::NotFound(format!("agent {name:?}")));
-            }
-            // A rule that names the agent must not stop the agent being deleted. The
-            // name comes out of the rule; a rule left naming no one is deleted, for
-            // a rule with no agents would mean every agent.
-            let rules: Vec<(i64, String)> = tx
-                .prepare("SELECT id, spec FROM rule")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            for (id, spec) in rules {
-                let mut rule: RawRule = serde_json::from_str(&spec)
-                    .map_err(|_| Error::Internal(anyhow!("rule {id} in the store is not valid")))?;
-                let Some(agents) = rule.agents.as_mut() else {
-                    continue;
-                };
-                let before = agents.len();
-                agents.retain(|a| a != name);
-                if agents.is_empty() {
-                    tx.execute("DELETE FROM rule WHERE id = ?1", params![id])?;
-                } else if agents.len() != before {
-                    tx.execute(
-                        "UPDATE rule SET spec = ?1 WHERE id = ?2",
-                        params![to_json(&rule)?, id],
-                    )?;
-                }
-            }
-            Ok(())
+    pub fn delete_agent(&mut self, who: &Who, name: &str) -> Result<Policy, Error> {
+        let ((), policy) = self.change(who, "delete agent", name, "", |tx, _| {
+            own_agent(tx, who, name)?;
+            remove_agent(tx, name)
         })?;
         Ok(policy)
     }
@@ -497,10 +642,56 @@ impl Store {
     /// # Errors
     ///
     /// See [`Error`].
-    pub fn add_rule(&mut self, actor: &str, rule: &RawRule) -> Result<(i64, Policy), Error> {
+    pub fn add_rule(&mut self, who: &Who, rule: &RawRule) -> Result<(i64, Policy), Error> {
         let detail = to_json(rule)?;
-        self.change(actor, "add rule", "", &detail, |tx, _| {
-            tx.execute("INSERT INTO rule (spec) VALUES (?1)", params![detail])?;
+        self.change(who, "add rule", "", &detail, |tx, _| {
+            if let Some(users) = &rule.users {
+                who.admin_only("make a rule for users")?;
+                if users.is_empty() {
+                    return Err(Error::Invalid(
+                        "users must not be empty; leave it out".into(),
+                    ));
+                }
+                for user in users {
+                    if !user_exists(tx, user)? {
+                        return Err(Error::Invalid(format!("there is no user {user:?}")));
+                    }
+                }
+            }
+            if let Some(groups) = &rule.groups {
+                who.admin_only("make a rule for groups")?;
+                if groups.is_empty() || groups.len() > 64 {
+                    return Err(Error::Invalid(
+                        "groups must name between 1 and 64 groups; leave it out".into(),
+                    ));
+                }
+                if groups
+                    .iter()
+                    .any(|g| g.is_empty() || g.len() > 128 || g.chars().any(char::is_control))
+                {
+                    return Err(Error::Invalid(
+                        "a group is 1 to 128 bytes with no control characters".into(),
+                    ));
+                }
+            }
+            if !who.is_admin() {
+                // A user's rule is about that user's agents and no others. A rule
+                // that names no agent would be about every agent.
+                may_define_rules(tx, who)?;
+                let named = rule.agents.as_deref().unwrap_or_default();
+                if named.is_empty() {
+                    return Err(Error::Forbidden(
+                        "only an administrator may make a rule for every agent".into(),
+                    ));
+                }
+                for agent in named {
+                    own_agent(tx, who, agent)?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO rule (spec, owner) VALUES (?1, ?2)",
+                params![detail, who.user],
+            )?;
             Ok(tx.last_insert_rowid())
         })
     }
@@ -510,25 +701,58 @@ impl Store {
     /// # Errors
     ///
     /// See [`Error`].
-    pub fn delete_rule(&mut self, actor: &str, id: i64) -> Result<Policy, Error> {
+    pub fn delete_rule(&mut self, who: &Who, id: i64) -> Result<Policy, Error> {
         let target = id.to_string();
-        let ((), policy) = self.change(actor, "delete rule", &target, "", |tx, _| {
-            match tx.execute("DELETE FROM rule WHERE id = ?1", params![id])? {
-                0 => Err(Error::NotFound(format!("rule {id}"))),
-                _ => Ok(()),
+        let ((), policy) = self.change(who, "delete rule", &target, "", |tx, _| {
+            let owner: Option<Owner> = tx
+                .query_row("SELECT owner FROM rule WHERE id = ?1", params![id], |r| {
+                    r.get(0).map(Owner)
+                })
+                .optional()?;
+            match owner {
+                Some(Owner(owner)) if who.owns(owner.as_deref()) => {}
+                // Rules for every agent are shown to users; those are the only
+                // rules a user can see and not delete.
+                Some(Owner(None)) => {
+                    return Err(Error::Forbidden(format!(
+                        "rule {id} is not yours to delete"
+                    )));
+                }
+                _ => return Err(Error::NotFound(format!("rule {id}"))),
             }
+            tx.execute("DELETE FROM rule WHERE id = ?1", params![id])?;
+            Ok(())
         })?;
         Ok(policy)
     }
 
-    /// Every secret, without its value.
+    /// The secrets the caller can see, without their values: all of them for an
+    /// administrator, and for a user those they hold.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read.
-    pub fn secrets(&self) -> anyhow::Result<Vec<SecretView>> {
+    pub fn secrets(&self, who: &Who) -> anyhow::Result<Vec<SecretView>> {
+        let mut query = self
+            .db
+            .prepare("SELECT name, created, owner, shared FROM secret ORDER BY name")?;
+        let rows: Vec<(String, String, Option<String>, bool)> = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
-        for (name, created) in pairs(&self.db, "SELECT name, created FROM secret ORDER BY name")? {
+        for (name, created, owner, shared) in rows {
+            let held = holds(&self.db, who, &name).map_err(internal)?;
+            // A user also sees what an administrator granted to their agents.
+            let granted: bool = self
+                .db
+                .prepare(
+                    "SELECT 1 FROM grant_ g JOIN agent a ON a.name = g.agent \
+                     WHERE g.secret = ?1 AND a.owner = ?2",
+                )?
+                .exists(params![name, who.scope()])?;
+            if !held && !granted {
+                continue;
+            }
             let bindings = strings(
                 &self.db,
                 "SELECT spec FROM binding WHERE secret = ?1 ORDER BY id",
@@ -537,14 +761,34 @@ impl Store {
             .iter()
             .map(|spec| from_json(spec))
             .collect::<anyhow::Result<_>>()?;
-            let agents = strings(
-                &self.db,
-                "SELECT agent FROM grant_ WHERE secret = ?1 ORDER BY agent",
-                &name,
-            )?;
+            // A user is not told which of other people's agents use a secret.
+            let agents = self
+                .db
+                .prepare(
+                    "SELECT g.agent FROM grant_ g JOIN agent a ON a.name = g.agent \
+                     WHERE g.secret = ?1 AND (?2 IS NULL OR a.owner = ?2) ORDER BY g.agent",
+                )?
+                .query_map(params![name, who.scope()], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let shared_with = |table: &str, column: &str| -> anyhow::Result<Vec<String>> {
+                if !who.is_admin() {
+                    return Ok(Vec::new());
+                }
+                strings(
+                    &self.db,
+                    &format!("SELECT {column} FROM {table} WHERE secret = ?1 ORDER BY {column}"),
+                    &name,
+                )
+            };
             out.push(SecretView {
+                mine: who.owns(owner.as_deref()),
+                held,
+                users: shared_with("secret_user", "user")?,
+                groups: shared_with("secret_group", "grp")?,
                 name,
                 created,
+                owner,
+                shared,
                 bindings,
                 agents,
             });
@@ -552,24 +796,175 @@ impl Store {
         Ok(out)
     }
 
-    /// Every agent.
+    /// Says who holds a system secret: every user, the users named, and the
+    /// members of the provider's groups named. A part left out is kept.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may, and only for a secret that belongs
+    /// to the system.
+    pub fn share_secret(
+        &mut self,
+        who: &Who,
+        name: &str,
+        shared: Option<bool>,
+        users: Option<&[String]>,
+        groups: Option<&[String]>,
+    ) -> Result<Policy, Error> {
+        who.admin_only("share a secret")?;
+        let list =
+            |v: Option<&[String]>| v.map_or("kept".to_string(), |v| format!("[{}]", v.join(", ")));
+        let detail = format!(
+            "every user {}, users {}, groups {}",
+            shared.map_or("kept".to_string(), |s| s.to_string()),
+            list(users),
+            list(groups)
+        );
+        let ((), policy) = self.change(who, "share secret", name, &detail, |tx, _| {
+            match owner_of(tx, "secret", name)? {
+                None => return Err(Error::NotFound(format!("secret {name:?}"))),
+                Some(Owner(Some(_))) => {
+                    return Err(Error::Invalid(format!(
+                        "secret {name:?} belongs to a user; only a system secret is shared"
+                    )));
+                }
+                Some(Owner(None)) => {}
+            }
+            if let Some(shared) = shared {
+                tx.execute(
+                    "UPDATE secret SET shared = ?2 WHERE name = ?1",
+                    params![name, shared],
+                )?;
+            }
+            if let Some(users) = users {
+                tx.execute("DELETE FROM secret_user WHERE secret = ?1", params![name])?;
+                for user in users {
+                    if !user_exists(tx, user)? {
+                        return Err(Error::Invalid(format!("there is no user {user:?}")));
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO secret_user (secret, user) VALUES (?1, ?2)",
+                        params![name, user],
+                    )?;
+                }
+            }
+            if let Some(groups) = groups {
+                if groups.len() > MAX_GROUPS {
+                    return Err(Error::Invalid("too many groups".into()));
+                }
+                tx.execute("DELETE FROM secret_group WHERE secret = ?1", params![name])?;
+                for group in groups {
+                    if group.is_empty() || group.len() > MAX_GROUP_BYTES {
+                        return Err(Error::Invalid("a group name is empty or too long".into()));
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO secret_group (secret, grp) VALUES (?1, ?2)",
+                        params![name, group],
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(policy)
+    }
+
+    /// Gives a secret to a user, or to the system with `None`. A secret that leaves
+    /// the system is no longer shared with anyone.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn set_secret_owner(
+        &mut self,
+        who: &Who,
+        name: &str,
+        owner: Option<&str>,
+    ) -> Result<Policy, Error> {
+        who.admin_only("give a secret to someone")?;
+        let detail = format!("owner {}", owner.unwrap_or("system"));
+        let ((), policy) = self.change(who, "set secret owner", name, &detail, |tx, _| {
+            if let Some(owner) = owner {
+                if !user_exists(tx, owner)? {
+                    return Err(Error::Invalid(format!("there is no user {owner:?}")));
+                }
+                tx.execute("DELETE FROM secret_user WHERE secret = ?1", params![name])?;
+                tx.execute("DELETE FROM secret_group WHERE secret = ?1", params![name])?;
+            }
+            match tx.execute(
+                "UPDATE secret SET owner = ?2, shared = (shared AND ?2 IS NULL) WHERE name = ?1",
+                params![name, owner],
+            )? {
+                0 => Err(Error::NotFound(format!("secret {name:?}"))),
+                _ => Ok(()),
+            }
+        })?;
+        Ok(policy)
+    }
+
+    /// Gives an agent to a user, or to the system with `None`. Grants of secrets the
+    /// new owner does not hold are dropped.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn set_agent_owner(
+        &mut self,
+        who: &Who,
+        name: &str,
+        owner: Option<&str>,
+    ) -> Result<Policy, Error> {
+        who.admin_only("give an agent to someone")?;
+        let detail = format!("owner {}", owner.unwrap_or("system"));
+        let ((), policy) = self.change(who, "set agent owner", name, &detail, |tx, _| {
+            if let Some(owner) = owner
+                && !user_exists(tx, owner)?
+            {
+                return Err(Error::Invalid(format!("there is no user {owner:?}")));
+            }
+            let Some(Owner(before)) = owner_of(tx, "agent", name)? else {
+                return Err(Error::NotFound(format!("agent {name:?}")));
+            };
+            if before.as_deref() == owner {
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE agent SET owner = ?2 WHERE name = ?1",
+                params![name, owner],
+            )?;
+            // What it was granted was granted under its old owner. Nothing is kept
+            // for the new one that they do not hold; an administrator grants it
+            // again if it is meant to stay.
+            tx.execute(
+                "UPDATE grant_ SET by_admin = 0 WHERE agent = ?1",
+                params![name],
+            )?;
+            Ok(())
+        })?;
+        Ok(policy)
+    }
+
+    /// The agents the caller can see: all for an administrator, their own for a user.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read.
-    pub fn agents(&self) -> anyhow::Result<Vec<AgentView>> {
-        let mut query = self
-            .db
-            .prepare("SELECT name, created, all_access FROM agent ORDER BY name")?;
-        let rows: Vec<(String, String, i64)> = query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    pub fn agents(&self, who: &Who) -> anyhow::Result<Vec<AgentView>> {
+        let mut query = self.db.prepare(
+            "SELECT name, created, all_access, owner FROM agent \
+             WHERE ?1 IS NULL OR owner = ?1 ORDER BY name",
+        )?;
+        let rows: Vec<(String, String, i64, Option<String>)> = query
+            .query_map(params![who.scope()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
-        for (name, created, all_access) in rows {
+        for (name, created, all_access, owner) in rows {
             let secrets = strings(&self.db, GRANTS, &name)?;
             out.push(AgentView {
                 name,
                 created,
+                owner,
                 access: access_from(all_access),
                 secrets,
             });
@@ -577,24 +972,270 @@ impl Store {
         Ok(out)
     }
 
-    /// Every rule, in the order the policy numbers them.
+    /// The rules the caller can see, in the order the policy numbers them. A user
+    /// sees the rules that touch their agents, with other people's agents left out.
     ///
     /// # Errors
     ///
     /// Fails when the store cannot be read.
-    pub fn rules(&self) -> anyhow::Result<Vec<RuleView>> {
-        let mut query = self.db.prepare("SELECT id, spec FROM rule ORDER BY id")?;
-        let rows: Vec<(i64, String)> = query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    pub fn rules(&self, who: &Who) -> anyhow::Result<Vec<RuleView>> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, spec, owner FROM rule ORDER BY id")?;
+        let rows: Vec<(i64, String, Option<String>)> = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
-        rows.into_iter()
-            .map(|(id, spec)| {
-                Ok(RuleView {
+        let own: Option<Vec<String>> = if who.is_admin() {
+            None
+        } else {
+            Some(self.agents(who)?.into_iter().map(|a| a.name).collect())
+        };
+        let mut out = Vec::new();
+        for (id, spec, owner) in rows {
+            let mut rule: RawRule = from_json(&spec)?;
+            if let Some(own) = &own {
+                // What of this rule is about the caller: their agents, and
+                // themselves. A rule that names people and is about none of that
+                // is not shown.
+                let me = who.user.as_ref();
+                let names_me = rule
+                    .users
+                    .as_ref()
+                    .is_some_and(|u| me.is_some_and(|m| u.contains(m)));
+                let scoped = rule.agents.is_some() || rule.users.is_some() || rule.groups.is_some();
+                // Of the groups, the ones the caller is in.
+                if let (Some(groups), Some(me)) = (rule.groups.as_mut(), me) {
+                    let mine = strings(&self.db, "SELECT grp FROM user_group WHERE user = ?1", me)?;
+                    groups.retain(|g| mine.contains(g));
+                }
+                if rule.groups.as_ref().is_some_and(Vec::is_empty) {
+                    rule.groups = None;
+                }
+                if let Some(named) = rule.agents.as_mut() {
+                    named.retain(|a| own.contains(a));
+                }
+                if rule.agents.as_ref().is_some_and(Vec::is_empty) {
+                    rule.agents = None;
+                }
+                rule.users = names_me.then(|| me.cloned().into_iter().collect());
+                if scoped && rule.agents.is_none() && rule.users.is_none() && rule.groups.is_none()
+                {
+                    continue;
+                }
+            }
+            out.push(RuleView {
+                id,
+                mine: who.owns(owner.as_deref()),
+                owner,
+                rule,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Records that a person signed in, and says how they stand, with the policy as
+    /// it is now that their groups are known. Someone new is
+    /// admitted at once when `admin`, and otherwise waits for an administrator.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read or written, and when too many people
+    /// who were never admitted are already waiting.
+    pub fn sign_in(
+        &mut self,
+        id: &str,
+        label: &str,
+        admin: bool,
+        groups: &[String],
+    ) -> anyhow::Result<(UserView, Policy)> {
+        let tx = self.db.transaction()?;
+        if !user_exists(&tx, id).map_err(internal)? {
+            let waiting: i64 =
+                tx.query_row("SELECT count(*) FROM user_ WHERE admitted = 0", [], |r| {
+                    r.get(0)
+                })?;
+            if !admin && waiting >= MAX_WAITING {
+                bail!("too many people are waiting to be admitted");
+            }
+            tx.execute(
+                "INSERT INTO user_ (id, label, admitted, rules, created, seen) \
+                 VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+                params![id, label, admin, now()],
+            )?;
+            tx.execute(
+                "INSERT INTO audit (time, actor, action, target, detail) \
+                 VALUES (?1, ?2, 'first sign-in', ?3, ?4)",
+                params![
+                    now(),
+                    format!("user:{label}"),
                     id,
-                    rule: from_json(&spec)?,
+                    if admin {
+                        "admitted as an administrator"
+                    } else {
+                        "waiting to be admitted"
+                    }
+                ],
+            )?;
+        }
+        // An administrator is always admitted; that is decided by the configuration.
+        tx.execute(
+            "UPDATE user_ SET label = ?2, seen = ?3, admitted = admitted OR ?4 WHERE id = ?1",
+            params![id, label, now(), admin],
+        )?;
+        // Their groups are as the provider gave them this time. Sharing by group
+        // follows them, so the agents' grants are checked again below.
+        tx.execute("DELETE FROM user_group WHERE user = ?1", params![id])?;
+        for group in groups.iter().take(MAX_GROUPS) {
+            if !group.is_empty() && group.len() <= MAX_GROUP_BYTES {
+                tx.execute(
+                    "INSERT OR IGNORE INTO user_group (user, grp) VALUES (?1, ?2)",
+                    params![id, group],
+                )?;
+            }
+        }
+        prune_grants(&tx).map_err(internal)?;
+        let policy = load_policy(&tx, &self.key)?;
+        tx.commit()?;
+        let user = self
+            .user(id)?
+            .ok_or_else(|| anyhow!("the user just recorded is missing"))?;
+        Ok((user, policy))
+    }
+
+    /// One user, if there is such a user.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn user(&self, id: &str) -> anyhow::Result<Option<UserView>> {
+        Ok(self.all_users()?.into_iter().find(|u| u.id == id))
+    }
+
+    /// Every user.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn users(&self, who: &Who) -> Result<Vec<UserView>, Error> {
+        who.admin_only("list users")?;
+        Ok(self.all_users()?)
+    }
+
+    fn all_users(&self) -> anyhow::Result<Vec<UserView>> {
+        let mut query = self.db.prepare(
+            "SELECT id, label, admitted, rules, created, seen, \
+                 (SELECT count(*) FROM agent WHERE owner = user_.id), \
+                 (SELECT count(*) FROM secret WHERE owner = user_.id) \
+             FROM user_ ORDER BY label, id",
+        )?;
+        let rows = query
+            .query_map([], |r| {
+                Ok(UserView {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    admitted: r.get(2)?,
+                    rules: r.get(3)?,
+                    groups: Vec::new(),
+                    created: r.get(4)?,
+                    seen: r.get(5)?,
+                    agents: r.get(6)?,
+                    secrets: r.get(7)?,
                 })
+            })?
+            .collect::<Result<Vec<UserView>, _>>()?;
+        rows.into_iter()
+            .map(|mut user| {
+                user.groups = strings(
+                    &self.db,
+                    "SELECT grp FROM user_group WHERE user = ?1 ORDER BY grp",
+                    &user.id,
+                )?;
+                Ok(user)
             })
             .collect()
+    }
+
+    /// Admits a user or shuts them out, and says whether they may define network
+    /// rules. A part left out is kept. A user who is shut out cannot sign in; their
+    /// agents go on working until they are deleted.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn update_user(
+        &mut self,
+        who: &Who,
+        id: &str,
+        admitted: Option<bool>,
+        rules: Option<bool>,
+    ) -> Result<Policy, Error> {
+        who.admin_only("change a user")?;
+        let word = |v: Option<bool>| v.map_or("kept".to_string(), |v| v.to_string());
+        let detail = format!("admitted {}, rules {}", word(admitted), word(rules));
+        let ((), policy) = self.change(who, "update user", id, &detail, |tx, _| {
+            if !user_exists(tx, id)? {
+                return Err(Error::NotFound(format!("user {id:?}")));
+            }
+            tx.execute(
+                "UPDATE user_ SET admitted = coalesce(?2, admitted), rules = coalesce(?3, rules) \
+                 WHERE id = ?1",
+                params![id, admitted, rules],
+            )?;
+            Ok(())
+        })?;
+        Ok(policy)
+    }
+
+    /// Deletes a user with their agents, secrets and rules.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn delete_user(&mut self, who: &Who, id: &str) -> Result<Policy, Error> {
+        who.admin_only("delete a user")?;
+        let ((), policy) = self.change(who, "delete user", id, "", |tx, _| {
+            // Their agents go first, one at a time, so that each comes out of the
+            // rules that name it.
+            let agents: Vec<String> = tx
+                .prepare("SELECT name FROM agent WHERE owner = ?1")?
+                .query_map(params![id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for agent in agents {
+                remove_agent(tx, &agent)?;
+            }
+            // They come out of the rules that name them; a rule left naming no one
+            // is deleted, for it would otherwise be a rule for every agent.
+            let rules: Vec<(i64, String)> = tx
+                .prepare("SELECT id, spec FROM rule")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (rule_id, spec) in rules {
+                let mut rule: RawRule = serde_json::from_str(&spec).map_err(|_| {
+                    Error::Internal(anyhow!("rule {rule_id} in the store is not valid"))
+                })?;
+                let Some(users) = rule.users.as_mut() else {
+                    continue;
+                };
+                let before = users.len();
+                users.retain(|u| u != id);
+                if users.is_empty() && rule.agents.is_none() && rule.groups.is_none() {
+                    tx.execute("DELETE FROM rule WHERE id = ?1", params![rule_id])?;
+                } else if users.len() != before {
+                    if users.is_empty() {
+                        rule.users = None;
+                    }
+                    tx.execute(
+                        "UPDATE rule SET spec = ?1 WHERE id = ?2",
+                        params![to_json(&rule)?, rule_id],
+                    )?;
+                }
+            }
+            match tx.execute("DELETE FROM user_ WHERE id = ?1", params![id])? {
+                0 => Err(Error::NotFound(format!("user {id:?}"))),
+                _ => Ok(()),
+            }
+        })?;
+        Ok(policy)
     }
 
     /// The most recent management changes, newest first.
@@ -602,7 +1243,13 @@ impl Store {
     /// # Errors
     ///
     /// Fails when the store cannot be read.
-    pub fn audit(&self, limit: u32, before: Option<i64>) -> anyhow::Result<Vec<AuditView>> {
+    pub fn audit(
+        &self,
+        who: &Who,
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<AuditView>, Error> {
+        who.admin_only("read the audit log")?;
         let mut query = self.db.prepare(
             "SELECT id, time, actor, action, target, detail FROM audit \
              WHERE id < ?2 ORDER BY id DESC LIMIT ?1",
@@ -672,22 +1319,49 @@ fn grant_detail(access: Option<Access>, secrets: Option<&[String]>) -> String {
     parts.join(", ")
 }
 
-fn set_grants(tx: &Transaction<'_>, agent: &str, secrets: &[String]) -> Result<(), Error> {
+fn set_grants(
+    tx: &Transaction<'_>,
+    who: &Who,
+    agent: &str,
+    secrets: &[String],
+) -> Result<(), Error> {
+    // What an administrator granted stays marked as such, whoever saves the list
+    // next: it is what lets an agent keep a secret its owner does not hold.
+    let before: Vec<(String, String, bool)> = tx
+        .prepare("SELECT secret, access, by_admin FROM grant_ WHERE agent = ?1")?
+        .query_map(params![agent], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
     tx.execute("DELETE FROM grant_ WHERE agent = ?1", params![agent])?;
     for grant in secrets {
         let (secret, methods) = parse_grant(grant).map_err(|e| Error::Invalid(format!("{e:#}")))?;
-        if !exists(tx, "secret", secret)? {
-            return Err(Error::Invalid(format!("secret {secret:?} is not defined")));
-        }
+        let had = before.iter().find(|(name, ..)| name == secret);
         // Kept as the methods themselves, so that what `read` stands for can change
         // without changing what was granted.
-        let access = methods.map_or_else(
+        let mut access = methods.map_or_else(
             || "*".to_string(),
             |m| m.iter().map(Method::as_str).collect::<Vec<_>>().join(","),
         );
+        // The mark stays only on a grant left exactly as the administrator made it.
+        // One the owner has changed is the owner's, and goes when they stop
+        // holding the secret.
+        let mut by_admin =
+            who.is_admin() || had.is_some_and(|(_, was, by_admin)| *by_admin && *was == access);
+        if !holds(tx, who, secret)? {
+            // A user grants what they hold. What an administrator granted to their
+            // agent they may keep as it is, or leave out; anything else is, to
+            // them, not there at all.
+            match had {
+                Some((_, was, true)) => {
+                    access.clone_from(was);
+                    by_admin = true;
+                }
+                _ => return Err(Error::Invalid(format!("secret {secret:?} is not defined"))),
+            }
+        }
         let added = tx.execute(
-            "INSERT OR IGNORE INTO grant_ (agent, secret, access) VALUES (?1, ?2, ?3)",
-            params![agent, secret, access],
+            "INSERT OR IGNORE INTO grant_ (agent, secret, access, by_admin) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![agent, secret, access, by_admin],
         )?;
         if added == 0 {
             return Err(Error::Invalid(format!("secret {secret:?} is listed twice")));
@@ -697,6 +1371,148 @@ fn set_grants(tx: &Transaction<'_>, agent: &str, secrets: &[String]) -> Result<(
 }
 
 /// Whether `table` (a fixed name, never caller text) has a row called `name`.
+/// Deletes an agent and takes it out of the rules that name it.
+fn remove_agent(tx: &Transaction<'_>, name: &str) -> Result<(), Error> {
+    tx.execute("DELETE FROM agent WHERE name = ?1", params![name])?;
+    // A rule that names the agent must not stop the agent being deleted. The
+    // name comes out of the rule; a rule left naming no one is deleted, for
+    // a rule with no agents would mean every agent.
+    let rules: Vec<(i64, String)> = tx
+        .prepare("SELECT id, spec FROM rule")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, spec) in rules {
+        let mut rule: RawRule = serde_json::from_str(&spec)
+            .map_err(|_| Error::Internal(anyhow!("rule {id} in the store is not valid")))?;
+        let for_users = rule.users.is_some() || rule.groups.is_some();
+        let Some(agents) = rule.agents.as_mut() else {
+            continue;
+        };
+        let before = agents.len();
+        agents.retain(|a| a != name);
+        if agents.is_empty() && !for_users {
+            tx.execute("DELETE FROM rule WHERE id = ?1", params![id])?;
+        } else if agents.len() != before {
+            if agents.is_empty() {
+                rule.agents = None;
+            }
+            tx.execute(
+                "UPDATE rule SET spec = ?1 WHERE id = ?2",
+                params![to_json(&rule)?, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn user_exists(db: &Connection, id: &str) -> Result<bool, Error> {
+    let found: Option<i64> = db
+        .query_row("SELECT 1 FROM user_ WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn internal(e: Error) -> anyhow::Error {
+    match e {
+        Error::Internal(e) => e,
+        other => anyhow!("{other:?}"),
+    }
+}
+
+/// The owner of an agent or a secret, or `None` when there is no such thing.
+fn owner_of(db: &Connection, table: &'static str, name: &str) -> Result<Option<Owner>, Error> {
+    Ok(db
+        .query_row(
+            &format!("SELECT owner FROM {table} WHERE name = ?1"),
+            params![name],
+            |r| r.get(0).map(Owner),
+        )
+        .optional()?)
+}
+
+/// Whose something is: a user's, by id, or with `None` the system's.
+struct Owner(Option<String>);
+
+/// Fails unless the agent exists and is the caller's. To anyone else it is not there.
+fn own_agent(db: &Connection, who: &Who, name: &str) -> Result<(), Error> {
+    match owner_of(db, "agent", name)? {
+        Some(Owner(owner)) if who.owns(owner.as_deref()) => Ok(()),
+        _ => Err(Error::NotFound(format!("agent {name:?}"))),
+    }
+}
+
+/// Whatever a change was, no agent of a user is left with a secret that user does
+/// not hold, unless an administrator granted it. This is what takes a secret away
+/// from a user's agents when it is taken away from the user.
+fn prune_grants(tx: &Connection) -> Result<(), Error> {
+    tx.execute(
+        &format!(
+            "DELETE FROM grant_ WHERE rowid IN ( \
+                 SELECT g.rowid FROM grant_ g \
+                 JOIN agent a ON a.name = g.agent JOIN secret s ON s.name = g.secret \
+                 WHERE a.owner IS NOT NULL AND g.by_admin = 0 AND NOT {})",
+            held_by("a.owner")
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// The condition, on a secret `s`, that the user named by `user` holds it: it is
+/// theirs, or it is the system's and shared with everyone, with them, or with a
+/// group the provider puts them in.
+fn held_by(user: &str) -> String {
+    format!(
+        "(s.owner IS {user} OR (s.owner IS NULL AND (s.shared = 1 \
+            OR EXISTS (SELECT 1 FROM secret_user su WHERE su.secret = s.name AND su.user = {user}) \
+            OR EXISTS (SELECT 1 FROM secret_group sg JOIN user_group ug ON ug.grp = sg.grp \
+                       WHERE sg.secret = s.name AND ug.user = {user}))))"
+    )
+}
+
+/// Whether the caller may grant this secret: an administrator any, a user one they
+/// hold.
+fn holds(db: &Connection, who: &Who, secret: &str) -> Result<bool, Error> {
+    let Some(user) = who.scope() else {
+        return exists(db, "secret", secret);
+    };
+    let found: Option<i64> = db
+        .query_row(
+            &format!(
+                "SELECT 1 FROM secret s WHERE s.name = ?1 AND {}",
+                held_by("?2")
+            ),
+            params![secret, user],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Fails unless the caller may decide where agents connect: an administrator, or a
+/// user an administrator has allowed to.
+fn may_define_rules(db: &Connection, who: &Who) -> Result<(), Error> {
+    let Some(user) = who.scope() else {
+        return Ok(());
+    };
+    let allowed: Option<bool> = db
+        .query_row(
+            "SELECT rules FROM user_ WHERE id = ?1",
+            params![user],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if allowed == Some(true) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden(
+            "an administrator has not let you define network access".into(),
+        ))
+    }
+}
+
 fn exists(db: &Connection, table: &'static str, name: &str) -> Result<bool, Error> {
     let found: Option<i64> = db
         .query_row(
@@ -706,14 +1522,6 @@ fn exists(db: &Connection, table: &'static str, name: &str) -> Result<bool, Erro
         )
         .optional()?;
     Ok(found.is_some())
-}
-
-fn pairs(db: &Connection, sql: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let mut query = db.prepare(sql)?;
-    let rows = query
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok(rows)
 }
 
 /// An agent's grants as they are written: `name`, or `name:` and the methods.
@@ -741,11 +1549,12 @@ fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> anyhow::Result<T> {
 fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
     let mut secrets = Vec::new();
     {
-        let mut query = db.prepare("SELECT name, nonce, sealed FROM secret ORDER BY name")?;
-        let rows: Vec<(String, Vec<u8>, Vec<u8>)> = query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let mut query =
+            db.prepare("SELECT name, nonce, sealed, owner IS NOT NULL FROM secret ORDER BY name")?;
+        let rows: Vec<(String, Vec<u8>, Vec<u8>, bool)> = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
-        for (name, nonce, sealed) in rows {
+        for (name, nonce, sealed, public_only) in rows {
             let value = open(key, &name, &nonce, sealed)
                 .with_context(|| format!("secret {name:?} does not open under the master key"))?;
             let bindings = strings(
@@ -762,6 +1571,7 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
                 file: None,
                 env: None,
                 bindings,
+                public_only,
             });
         }
     }
@@ -789,10 +1599,44 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
         let specs: Vec<String> = query
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        specs
-            .iter()
-            .map(|spec| from_json(spec))
-            .collect::<anyhow::Result<Vec<RawRule>>>()?
+        let mut rules = Vec::new();
+        for spec in specs {
+            let mut rule: RawRule = from_json(&spec)?;
+            // A rule for users or groups is a rule for their agents, whichever they
+            // have now. A group is whoever was in it when they last signed in.
+            if rule.users.is_some() || rule.groups.is_some() {
+                let mut named = rule.agents.take().unwrap_or_default();
+                let mut found = Vec::new();
+                for user in rule.users.take().unwrap_or_default() {
+                    found.extend(strings(
+                        db,
+                        "SELECT name FROM agent WHERE owner = ?1",
+                        &user,
+                    )?);
+                }
+                for group in rule.groups.take().unwrap_or_default() {
+                    found.extend(strings(
+                        db,
+                        "SELECT a.name FROM agent a JOIN user_group g ON g.user = a.owner \
+                         JOIN user_ u ON u.id = a.owner WHERE g.grp = ?1 AND u.admitted = 1",
+                        &group,
+                    )?);
+                }
+                for agent in found {
+                    if !named.contains(&agent) {
+                        named.push(agent);
+                    }
+                }
+                // With no agent to apply to it says nothing. It must not be read as
+                // a rule that names no one, which is a rule for every agent.
+                if named.is_empty() {
+                    continue;
+                }
+                rule.agents = Some(named);
+            }
+            rules.push(rule);
+        }
+        rules
     };
 
     build_policy(
@@ -917,6 +1761,10 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sys() -> Who {
+        Who::system("t")
+    }
     use crate::config::RawAction;
 
     fn temp(name: &str) -> PathBuf {
@@ -948,14 +1796,14 @@ mod tests {
             let mut store = Store::open(&dir).unwrap();
             store
                 .put_secret(
-                    "t",
+                    &sys(),
                     "key",
                     Some(&secret("CANARY-value")),
                     Some(&[binding("a.com")]),
                 )
                 .unwrap();
             token = store
-                .create_agent("t", "bot", Access::No, &["key".into()])
+                .create_agent(&sys(), "bot", Access::No, &["key".into()])
                 .unwrap()
                 .0;
         }
@@ -987,7 +1835,7 @@ mod tests {
         for name in ["a", "b"] {
             store
                 .put_secret(
-                    "t",
+                    &sys(),
                     name,
                     Some(&secret(name)),
                     Some(&[binding(&format!("{name}.com"))]),
@@ -1010,21 +1858,25 @@ mod tests {
     fn an_agent_named_in_a_rule_can_be_deleted() {
         let dir = temp("rule-agent");
         let mut store = Store::open(&dir).unwrap();
-        store.create_agent("t", "bot", Access::No, &[]).unwrap();
-        store.create_agent("t", "other", Access::No, &[]).unwrap();
+        store.create_agent(&sys(), "bot", Access::No, &[]).unwrap();
+        store
+            .create_agent(&sys(), "other", Access::No, &[])
+            .unwrap();
         let rule = |agents: &[&str]| RawRule {
             action: crate::config::RawAction::Allow,
             host: Some("a.com".into()),
             cidr: None,
             ports: None,
             agents: Some(agents.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
         };
-        store.add_rule("t", &rule(&["bot"])).unwrap();
-        store.add_rule("t", &rule(&["bot", "other"])).unwrap();
+        store.add_rule(&sys(), &rule(&["bot"])).unwrap();
+        store.add_rule(&sys(), &rule(&["bot", "other"])).unwrap();
 
-        store.delete_agent("t", "bot").unwrap();
+        store.delete_agent(&sys(), "bot").unwrap();
         // The rule that named only the deleted agent is gone, not widened to all.
-        let rules = store.rules().unwrap();
+        let rules = store.rules(&sys()).unwrap();
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].rule.agents, Some(vec!["other".to_string()]));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1035,29 +1887,29 @@ mod tests {
         let dir = temp("grant-methods");
         let mut store = Store::open(&dir).unwrap();
         store
-            .put_secret("t", "key", Some(&secret("v")), Some(&[binding("a.com")]))
+            .put_secret(&sys(), "key", Some(&secret("v")), Some(&[binding("a.com")]))
             .unwrap();
         let (token, policy) = store
-            .create_agent("t", "bot", Access::No, &["key:read,purge".into()])
+            .create_agent(&sys(), "bot", Access::No, &["key:read,purge".into()])
             .unwrap();
         let kept = ["key:GET,HEAD,OPTIONS,PURGE"];
-        assert_eq!(store.agents().unwrap()[0].secrets, kept);
+        assert_eq!(store.agents(&sys()).unwrap()[0].secrets, kept);
         let bot = policy.authenticate("bot", &token).unwrap();
         assert_eq!(bot.secrets[0].methods.as_ref().unwrap().len(), 4);
 
         for bad in ["key:", "key:G T", "key:trace", "key:read,"] {
-            let refused = store.update_agent("t", "bot", None, Some(&[bad.into()]));
+            let refused = store.update_agent(&sys(), "bot", None, Some(&[bad.into()]));
             assert!(
                 matches!(refused, Err(Error::Invalid(_))),
                 "{bad}: {refused:?}"
             );
         }
-        assert_eq!(store.agents().unwrap()[0].secrets, kept);
+        assert_eq!(store.agents(&sys()).unwrap()[0].secrets, kept);
 
         store
-            .update_agent("t", "bot", None, Some(&["key:write,*".into()]))
+            .update_agent(&sys(), "bot", None, Some(&["key:write,*".into()]))
             .unwrap();
-        assert_eq!(store.agents().unwrap()[0].secrets, ["key"]);
+        assert_eq!(store.agents(&sys()).unwrap()[0].secrets, ["key"]);
 
         // A store from before a grant could name methods: the column is added.
         drop(store);
@@ -1066,7 +1918,7 @@ mod tests {
             .unwrap();
         drop(db);
         let store = Store::open(&dir).unwrap();
-        assert_eq!(store.agents().unwrap()[0].secrets, ["key"]);
+        assert_eq!(store.agents(&sys()).unwrap()[0].secrets, ["key"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1080,7 +1932,10 @@ mod tests {
             ("no", Access::No),
             ("def", Access::Default),
         ] {
-            tokens.push((name, store.create_agent("t", name, access, &[]).unwrap().0));
+            tokens.push((
+                name,
+                store.create_agent(&sys(), name, access, &[]).unwrap().0,
+            ));
         }
         let reach = |policy: &Policy| -> Vec<bool> {
             tokens
@@ -1091,20 +1946,453 @@ mod tests {
         assert!(!store.default_access().unwrap());
         assert_eq!(reach(&store.policy().unwrap()), [true, false, false]);
 
-        let policy = store.set_default_access("t", true).unwrap();
+        let policy = store.set_default_access(&sys(), true).unwrap();
         assert_eq!(reach(&policy), [true, false, true]);
-        assert_eq!(store.agents().unwrap()[0].access, Access::Default);
+        assert_eq!(store.agents(&sys()).unwrap()[0].access, Access::Default);
 
         // It is kept, and an agent can be told to stop following it.
         drop(store);
         let mut store = Store::open(&dir).unwrap();
         assert!(store.default_access().unwrap());
         let policy = store
-            .update_agent("t", "def", Some(Access::No), None)
+            .update_agent(&sys(), "def", Some(Access::No), None)
             .unwrap();
         assert_eq!(reach(&policy), [true, false, false]);
-        let policy = store.set_default_access("t", false).unwrap();
+        let policy = store.set_default_access(&sys(), false).unwrap();
         assert_eq!(reach(&policy), [true, false, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store with a system secret and agent, two users, and for each user a
+    /// secret and an agent of their own.
+    fn peopled(name: &str) -> (std::path::PathBuf, Store, Who, Who) {
+        let dir = temp(name);
+        let mut store = Store::open(&dir).unwrap();
+        store
+            .sign_in("ann", "ann@example.com", false, &["staff".into()])
+            .unwrap();
+        store.sign_in("bob", "bob@example.com", false, &[]).unwrap();
+        store.update_user(&sys(), "ann", Some(true), None).unwrap();
+        store.update_user(&sys(), "bob", Some(true), None).unwrap();
+        let ann = Who::user("user:ann", "ann", false);
+        let bob = Who::user("user:bob", "bob", false);
+        for (who, key, host, agent) in [
+            (&sys(), "sys-key", "sys.com", "sys-bot"),
+            (&ann, "ann-key", "ann.com", "ann-bot"),
+            (&bob, "bob-key", "bob.com", "bob-bot"),
+        ] {
+            store
+                .put_secret(who, key, Some(&secret("v")), Some(&[binding(host)]))
+                .unwrap();
+            store
+                .create_agent(who, agent, Access::Default, &[])
+                .unwrap();
+        }
+        (dir, store, ann, bob)
+    }
+
+    fn names<T>(items: &[T], name: impl Fn(&T) -> &str) -> Vec<String> {
+        items.iter().map(|i| name(i).to_string()).collect()
+    }
+
+    #[test]
+    fn a_user_sees_and_changes_only_their_own() {
+        let (dir, mut store, ann, bob) = peopled("users-own");
+        assert_eq!(
+            names(&store.agents(&ann).unwrap(), |a| &a.name),
+            ["ann-bot"]
+        );
+        assert_eq!(
+            names(&store.secrets(&ann).unwrap(), |s| &s.name),
+            ["ann-key"]
+        );
+        assert_eq!(store.agents(&sys()).unwrap().len(), 3);
+        assert_eq!(store.secrets(&sys()).unwrap().len(), 3);
+        assert_eq!(store.agents(&ann).unwrap()[0].owner.as_deref(), Some("ann"));
+        assert_eq!(store.agents(&sys()).unwrap()[2].owner, None);
+
+        // Another's agent is, to a user, not there.
+        for refused in [
+            store.update_agent(&ann, "bob-bot", None, Some(&[])).err(),
+            store.rotate_agent_token(&ann, "bob-bot").err(),
+            store.delete_agent(&ann, "bob-bot").err(),
+            store.delete_agent(&ann, "sys-bot").err(),
+        ] {
+            assert!(matches!(refused, Some(Error::NotFound(_))), "{refused:?}");
+        }
+        // Nor is another's secret: it cannot be granted, replaced or deleted, and
+        // taking its name says only that the name is taken.
+        for key in ["bob-key", "sys-key", "nope"] {
+            let refused = store.update_agent(&ann, "ann-bot", None, Some(&[key.into()]));
+            assert!(
+                matches!(refused, Err(Error::Invalid(_))),
+                "{key}: {refused:?}"
+            );
+        }
+        let refused = store.put_secret(&ann, "bob-key", Some(&secret("mine now")), None);
+        assert!(matches!(refused, Err(Error::Exists(_))), "{refused:?}");
+        let refused = store.delete_secret(&ann, "bob-key");
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+
+        // What is an administrator's alone.
+        for refused in [
+            store.users(&ann).err(),
+            store.audit(&ann, 10, None).err(),
+            store.set_default_access(&ann, true).err(),
+            store.update_user(&ann, "ann", None, Some(true)).err(),
+            store.delete_user(&ann, "bob").err(),
+            store
+                .share_secret(&ann, "ann-key", Some(true), None, None)
+                .err(),
+            store.set_secret_owner(&ann, "sys-key", Some("ann")).err(),
+            store.set_agent_owner(&ann, "sys-bot", Some("ann")).err(),
+        ] {
+            assert!(matches!(refused, Some(Error::Forbidden(_))), "{refused:?}");
+        }
+
+        // Their own they may use as they like.
+        store
+            .update_agent(&ann, "ann-bot", None, Some(&["ann-key:read".into()]))
+            .unwrap();
+        store
+            .update_agent(&bob, "bob-bot", None, Some(&["bob-key".into()]))
+            .unwrap();
+        assert_eq!(store.secrets(&ann).unwrap()[0].agents, ["ann-bot"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_system_secret_is_held_by_those_it_is_shared_with() {
+        let (dir, mut store, ann, bob) = peopled("users-share");
+        let grant = |store: &mut Store, who: &Who, bot: &str| {
+            store.update_agent(who, bot, None, Some(&["sys-key".into()]))
+        };
+        let has = |store: &Store, bot: &str| {
+            let agents = store.agents(&sys()).unwrap();
+            !agents
+                .iter()
+                .find(|a| a.name == bot)
+                .unwrap()
+                .secrets
+                .is_empty()
+        };
+        assert!(grant(&mut store, &ann, "ann-bot").is_err());
+
+        // By name.
+        store
+            .share_secret(&sys(), "sys-key", None, Some(&["ann".into()]), None)
+            .unwrap();
+        grant(&mut store, &ann, "ann-bot").unwrap();
+        assert!(grant(&mut store, &bob, "bob-bot").is_err());
+        let seen = &store.secrets(&ann).unwrap()[1];
+        assert!(seen.held && !seen.mine && seen.users.is_empty(), "{seen:?}");
+        // Holding it is not owning it.
+        let refused = store.put_secret(&ann, "sys-key", Some(&secret("x")), None);
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "{refused:?}");
+        let refused = store.delete_secret(&ann, "sys-key");
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "{refused:?}");
+
+        // Taking it back takes it from her agent, and from the policy.
+        let policy = store
+            .share_secret(&sys(), "sys-key", None, Some(&[]), None)
+            .unwrap();
+        assert!(!has(&store, "ann-bot"));
+        assert!(policy.agent("ann-bot").unwrap().secrets.is_empty());
+
+        // By a group the provider puts her in; and gone when she leaves the group.
+        store
+            .share_secret(&sys(), "sys-key", None, None, Some(&["staff".into()]))
+            .unwrap();
+        grant(&mut store, &ann, "ann-bot").unwrap();
+        assert!(grant(&mut store, &bob, "bob-bot").is_err());
+        let (_, policy) = store.sign_in("ann", "ann@example.com", false, &[]).unwrap();
+        assert!(!has(&store, "ann-bot"));
+        assert!(policy.agent("ann-bot").unwrap().secrets.is_empty());
+
+        // With everyone.
+        store
+            .share_secret(&sys(), "sys-key", Some(true), None, Some(&[]))
+            .unwrap();
+        grant(&mut store, &bob, "bob-bot").unwrap();
+
+        // Only a system secret is shared; one given to the system can be.
+        let refused = store.share_secret(&sys(), "ann-key", Some(true), None, None);
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        store.set_secret_owner(&sys(), "ann-key", None).unwrap();
+        assert!(
+            store
+                .secrets(&ann)
+                .unwrap()
+                .iter()
+                .all(|s| s.name != "ann-key")
+        );
+        store
+            .share_secret(&sys(), "ann-key", Some(true), None, None)
+            .unwrap();
+        // Given to a user, it is shared with no one.
+        store
+            .set_secret_owner(&sys(), "sys-key", Some("ann"))
+            .unwrap();
+        assert!(!has(&store, "bob-bot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_administrator_may_grant_any_secret_to_any_agent() {
+        let (dir, mut store, ann, _bob) = peopled("users-admin-grant");
+        let admin = Who::user("user:root", "ann", true);
+        store
+            .update_agent(&sys(), "ann-bot", None, Some(&["sys-key:read".into()]))
+            .unwrap();
+        // She sees it on her agent, without holding it.
+        let seen = store.secrets(&ann).unwrap();
+        let sys_key = seen.iter().find(|s| s.name == "sys-key").unwrap();
+        assert!(!sys_key.held && !sys_key.mine);
+        // She may keep it while changing other grants, but not widen it, and once
+        // she leaves it out she cannot put it back.
+        store
+            .update_agent(
+                &ann,
+                "ann-bot",
+                None,
+                Some(&["sys-key".into(), "ann-key".into()]),
+            )
+            .unwrap();
+        assert_eq!(
+            store.agents(&ann).unwrap()[0].secrets,
+            ["ann-key", "sys-key:GET,HEAD,OPTIONS"]
+        );
+        // It outlives an unrelated change to who holds what.
+        store
+            .share_secret(&sys(), "sys-key", Some(false), Some(&[]), None)
+            .unwrap();
+        assert_eq!(store.agents(&ann).unwrap()[0].secrets.len(), 2);
+        store
+            .update_agent(&ann, "ann-bot", None, Some(&["ann-key".into()]))
+            .unwrap();
+        let refused = store.update_agent(&ann, "ann-bot", None, Some(&["sys-key".into()]));
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        // A grant she widened herself is hers, not the administrator's: it goes
+        // when she stops holding the secret.
+        store
+            .share_secret(&sys(), "sys-key", None, Some(&["ann".into()]), None)
+            .unwrap();
+        store
+            .update_agent(&sys(), "ann-bot", None, Some(&["sys-key:read".into()]))
+            .unwrap();
+        store
+            .update_agent(&ann, "ann-bot", None, Some(&["sys-key".into()]))
+            .unwrap();
+        let policy = store
+            .share_secret(&sys(), "sys-key", None, Some(&[]), None)
+            .unwrap();
+        assert!(policy.agent("ann-bot").unwrap().secrets.is_empty());
+        // An agent given to a user keeps only what that user holds.
+        store
+            .update_agent(
+                &sys(),
+                "sys-bot",
+                None,
+                Some(&["sys-key".into(), "ann-key".into()]),
+            )
+            .unwrap();
+        let policy = store
+            .set_agent_owner(&sys(), "sys-bot", Some("ann"))
+            .unwrap();
+        assert_eq!(store.agents(&ann).unwrap()[1].secrets, ["ann-key"]);
+        assert_eq!(policy.agent("sys-bot").unwrap().secrets.len(), 1);
+        // An administrator who is also a user owns what they make, and sees all.
+        store
+            .create_agent(&admin, "root-bot", Access::Yes, &["bob-key".into()])
+            .unwrap();
+        assert_eq!(store.agents(&admin).unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_access_is_for_users_who_are_allowed_it() {
+        let (dir, mut store, ann, _bob) = peopled("users-rules");
+        let rule = |agents: Option<&[&str]>| RawRule {
+            action: crate::config::RawAction::Allow,
+            host: Some("a.com".into()),
+            cidr: None,
+            ports: None,
+            agents: agents.map(|a| a.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
+        };
+        for refused in [
+            store.add_rule(&ann, &rule(Some(&["ann-bot"]))).err(),
+            store
+                .update_agent(&ann, "ann-bot", Some(Access::Yes), None)
+                .err(),
+            store.create_agent(&ann, "ann-two", Access::Yes, &[]).err(),
+        ] {
+            assert!(matches!(refused, Some(Error::Forbidden(_))), "{refused:?}");
+        }
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        let (id, _) = store.add_rule(&ann, &rule(Some(&["ann-bot"]))).unwrap();
+        store
+            .update_agent(&ann, "ann-bot", Some(Access::Yes), None)
+            .unwrap();
+        // Still only about her own agents, and never about every agent.
+        let refused = store.add_rule(&ann, &rule(Some(&["ann-bot", "bob-bot"])));
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+        let refused = store.add_rule(&ann, &rule(None));
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "{refused:?}");
+
+        let (every, _) = store.add_rule(&sys(), &rule(None)).unwrap();
+        let (mixed, _) = store
+            .add_rule(&sys(), &rule(Some(&["ann-bot", "bob-bot"])))
+            .unwrap();
+        store.add_rule(&sys(), &rule(Some(&["bob-bot"]))).unwrap();
+        // She sees the rules that touch her agents, without other people's agents.
+        let seen = store.rules(&ann).unwrap();
+        assert_eq!(
+            seen.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [id, every, mixed]
+        );
+        assert_eq!(seen[2].rule.agents, Some(vec!["ann-bot".to_string()]));
+        assert!(seen[0].mine && !seen[1].mine && !seen[2].mine);
+        assert!(store.delete_rule(&ann, every).is_err());
+        assert!(store.delete_rule(&ann, mixed).is_err());
+        store.delete_rule(&ann, id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_for_a_user_lets_their_secret_reach_a_private_address() {
+        let (dir, mut store, ann, bob) = peopled("users-rule-for-user");
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let other: std::net::IpAddr = "10.0.0.6".parse().unwrap();
+        let host = crate::net::Host::parse("ann.com").unwrap();
+        let reaches = |policy: &Policy, bot: &str, addr| {
+            let agent = policy.agent(bot).unwrap();
+            !matches!(
+                policy.decide(&agent, &host, addr, 443),
+                crate::policy::Decision::Deny(_)
+            )
+        };
+        let policy = store
+            .update_agent(&ann, "ann-bot", None, Some(&["ann-key".into()]))
+            .unwrap();
+        // Her own secret, bound to a name that points into the network: refused.
+        assert!(!reaches(&policy, "ann-bot", lan));
+
+        let rule = |users: Option<&[&str]>| RawRule {
+            action: crate::config::RawAction::Allow,
+            host: None,
+            cidr: Some("10.0.0.5/32".into()),
+            ports: None,
+            agents: None,
+            users: users.map(|u| u.iter().map(|u| (*u).to_string()).collect()),
+            groups: None,
+        };
+        let for_group = |group: &str| RawRule {
+            users: None,
+            groups: Some(vec![group.to_string()]),
+            ..rule(None)
+        };
+        // Only an administrator makes a rule for users, and for users there are.
+        assert!(matches!(
+            store.add_rule(&ann, &rule(Some(&["ann"]))),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.add_rule(&sys(), &rule(Some(&["nobody"]))),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            store.add_rule(&sys(), &rule(Some(&[]))),
+            Err(Error::Invalid(_))
+        ));
+
+        let (id, policy) = store.add_rule(&sys(), &rule(Some(&["ann"]))).unwrap();
+        // Now that address, for her agents, and no other address or person.
+        assert!(reaches(&policy, "ann-bot", lan));
+        assert!(!reaches(&policy, "ann-bot", other));
+        assert!(!reaches(&policy, "bob-bot", lan));
+        assert!(!reaches(&policy, "sys-bot", lan));
+        // It covers agents she makes later, and she sees it without being able to delete it.
+        let (_, policy) = store
+            .create_agent(&ann, "ann-two", Access::Default, &[])
+            .unwrap();
+        assert!(reaches(&policy, "ann-two", lan));
+        let seen = store.rules(&ann).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].rule.users, Some(vec!["ann".to_string()]));
+        assert!(store.rules(&bob).unwrap().is_empty());
+        assert!(store.delete_rule(&ann, id).is_err());
+
+        // A rule for a group is for whoever was in it at their last sign-in.
+        assert!(matches!(
+            store.add_rule(&ann, &for_group("staff")),
+            Err(Error::Forbidden(_))
+        ));
+        let (gid, policy) = store.add_rule(&sys(), &for_group("staff")).unwrap();
+        assert!(!reaches(&policy, "bob-bot", lan));
+        assert!(store.rules(&bob).unwrap().is_empty());
+        let (_, policy) = store
+            .sign_in("bob", "bob", false, &["staff".into()])
+            .unwrap();
+        assert!(reaches(&policy, "bob-bot", lan));
+        assert!(!reaches(&policy, "bob-bot", other));
+        assert!(!reaches(&policy, "sys-bot", lan));
+        assert_eq!(
+            store.rules(&bob).unwrap()[0].rule.groups,
+            Some(vec!["staff".to_string()])
+        );
+        let (_, policy) = store.sign_in("bob", "bob", false, &[]).unwrap();
+        assert!(!reaches(&policy, "bob-bot", lan));
+        store.delete_rule(&sys(), gid).unwrap();
+
+        // A rule for a user with no agents is for no one, not for everyone.
+        store.delete_agent(&ann, "ann-bot").unwrap();
+        let policy = store.delete_agent(&ann, "ann-two").unwrap();
+        assert!(!reaches(&policy, "bob-bot", lan));
+        assert_eq!(store.rules(&sys()).unwrap().len(), 1);
+        // And it goes with her.
+        store.delete_user(&sys(), "ann").unwrap();
+        assert!(store.rules(&sys()).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn people_wait_to_be_admitted_and_leave_with_what_is_theirs() {
+        let dir = temp("users-admit");
+        let mut store = Store::open(&dir).unwrap();
+        let (new, _) = store.sign_in("u1", "one@example.com", false, &[]).unwrap();
+        assert!(!new.admitted && !new.rules);
+        // Signing in again changes nothing about that; an administrator is let in.
+        assert!(
+            !store
+                .sign_in("u1", "one@example.com", false, &[])
+                .unwrap()
+                .0
+                .admitted
+        );
+        assert!(
+            store
+                .sign_in("root", "root@example.com", true, &[])
+                .unwrap()
+                .0
+                .admitted
+        );
+        store.update_user(&sys(), "u1", Some(true), None).unwrap();
+        let one = Who::user("user:one", "u1", false);
+        store
+            .put_secret(&one, "k", Some(&secret("v")), Some(&[binding("a.com")]))
+            .unwrap();
+        store
+            .create_agent(&one, "bot", Access::Default, &["k".into()])
+            .unwrap();
+        assert_eq!(store.user("u1").unwrap().unwrap().agents, 1);
+
+        let policy = store.delete_user(&sys(), "u1").unwrap();
+        assert!(policy.agent("bot").is_none());
+        assert!(store.agents(&sys()).unwrap().is_empty());
+        assert!(store.secrets(&sys()).unwrap().is_empty());
+        assert!(store.user("u1").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1114,15 +2402,15 @@ mod tests {
         let mut store = Store::open(&dir).unwrap();
         for n in 0..5 {
             store
-                .create_agent("t", &format!("a{n}"), Access::No, &[])
+                .create_agent(&sys(), &format!("a{n}"), Access::No, &[])
                 .unwrap();
         }
-        let first = store.audit(2, None).unwrap();
-        let rest = store.audit(100, Some(first[1].id)).unwrap();
+        let first = store.audit(&sys(), 2, None).unwrap();
+        let rest = store.audit(&sys(), 100, Some(first[1].id)).unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(
             first.len() + rest.len(),
-            store.audit(100, None).unwrap().len()
+            store.audit(&sys(), 100, None).unwrap().len()
         );
         assert!(rest.iter().all(|r| r.id < first[1].id));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1133,23 +2421,23 @@ mod tests {
         let dir = temp("invalid");
         let mut store = Store::open(&dir).unwrap();
         store
-            .put_secret("t", "one", Some(&secret("1")), Some(&[binding("a.com")]))
+            .put_secret(&sys(), "one", Some(&secret("1")), Some(&[binding("a.com")]))
             .unwrap();
         store
-            .put_secret("t", "two", Some(&secret("2")), Some(&[binding("a.com")]))
+            .put_secret(&sys(), "two", Some(&secret("2")), Some(&[binding("a.com")]))
             .unwrap();
         // Both would write the same header to the same host.
-        let refused = store.create_agent("t", "bot", Access::No, &["one".into(), "two".into()]);
+        let refused = store.create_agent(&sys(), "bot", Access::No, &["one".into(), "two".into()]);
         assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
-        assert_eq!(store.agents().unwrap().len(), 0);
+        assert_eq!(store.agents(&sys()).unwrap().len(), 0);
 
         assert!(matches!(
-            store.create_agent("t", "bot", Access::No, &["missing".into()]),
+            store.create_agent(&sys(), "bot", Access::No, &["missing".into()]),
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
             store.put_secret(
-                "t",
+                &sys(),
                 "bad",
                 Some(&secret("x")),
                 Some(&[binding("not a host")])
@@ -1157,13 +2445,13 @@ mod tests {
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
-            store.put_secret("t", "new", None, Some(&[binding("b.com")])),
+            store.put_secret(&sys(), "new", None, Some(&[binding("b.com")])),
             Err(Error::Invalid(_))
         ));
-        assert_eq!(store.secrets().unwrap().len(), 2);
+        assert_eq!(store.secrets(&sys()).unwrap().len(), 2);
 
         store
-            .create_agent("t", "bot", Access::Yes, &["one".into()])
+            .create_agent(&sys(), "bot", Access::Yes, &["one".into()])
             .unwrap();
         let rule = RawRule {
             action: RawAction::Deny,
@@ -1171,18 +2459,20 @@ mod tests {
             cidr: None,
             ports: None,
             agents: Some(vec!["bot".into()]),
+            users: None,
+            groups: None,
         };
-        store.add_rule("t", &rule).unwrap();
+        store.add_rule(&sys(), &rule).unwrap();
         // A rule must name agents that exist.
         let ghost = RawRule {
             agents: Some(vec!["ghost".into()]),
             ..rule
         };
         assert!(matches!(
-            store.add_rule("t", &ghost),
+            store.add_rule(&sys(), &ghost),
             Err(Error::Invalid(_))
         ));
-        assert_eq!(store.rules().unwrap().len(), 1);
+        assert_eq!(store.rules(&sys()).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1192,18 +2482,21 @@ mod tests {
         let mut store = Store::open(&dir).unwrap();
         store
             .put_secret(
-                "t",
+                &sys(),
                 "key",
                 Some(&secret("CANARY-value")),
                 Some(&[binding("a.com")]),
             )
             .unwrap();
         store
-            .create_agent("t", "bot", Access::No, &["key".into()])
+            .create_agent(&sys(), "bot", Access::No, &["key".into()])
             .unwrap();
-        store.delete_secret("t", "key").unwrap();
-        assert_eq!(store.agents().unwrap()[0].secrets, Vec::<String>::new());
-        let audit = serde_json::to_string(&store.audit(100, None).unwrap()).unwrap();
+        store.delete_secret(&sys(), "key").unwrap();
+        assert_eq!(
+            store.agents(&sys()).unwrap()[0].secrets,
+            Vec::<String>::new()
+        );
+        let audit = serde_json::to_string(&store.audit(&sys(), 100, None).unwrap()).unwrap();
         assert!(
             audit.contains("put secret") && !audit.contains("CANARY"),
             "{audit}"
