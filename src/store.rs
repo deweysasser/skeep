@@ -102,8 +102,7 @@ const OWNER: &str = "TEXT REFERENCES user_(id) ON DELETE CASCADE";
 /// become one, so this bounds what strangers can add to the store.
 const MAX_WAITING: i64 = 256;
 /// Groups kept for one user, or one secret, and the longest name of one.
-const MAX_GROUPS: usize = 256;
-const MAX_GROUP_BYTES: usize = 128;
+use crate::oidc::{MAX_GROUP_BYTES, MAX_GROUPS};
 
 /// File names inside the store directory.
 const DATABASE: &str = "skeep.db";
@@ -961,7 +960,7 @@ impl Store {
                 && !may_rule(tx, owner)?
             {
                 tx.execute(
-                    "UPDATE agent SET all_access = 2 WHERE name = ?1",
+                    "UPDATE agent SET all_access = 2 WHERE name = ?1 AND all_access = 1",
                     params![name],
                 )?;
             }
@@ -1212,10 +1211,10 @@ impl Store {
             )?;
             if rules == Some(false) {
                 // What they decided while they were allowed to goes with the
-                // permission: their rules, and their agents' own say on access.
+                // permission: their rules, and their agents' own yes on access. A no stays a no.
                 tx.execute("DELETE FROM rule WHERE owner = ?1", params![id])?;
                 tx.execute(
-                    "UPDATE agent SET all_access = 2 WHERE owner = ?1",
+                    "UPDATE agent SET all_access = 2 WHERE owner = ?1 AND all_access = 1",
                     params![id],
                 )?;
             }
@@ -2469,6 +2468,15 @@ mod tests {
         assert!(!reaches(&policy, "ann-bot"));
         assert!(!policy.agent("ann-bot").unwrap().all_access);
         assert!(store.rules(&sys()).unwrap().is_empty());
+        // An agent that said no still says no, whatever the default is.
+        store
+            .update_agent(&sys(), "ann-bot", Some(Access::No), None)
+            .unwrap();
+        store.update_user(&sys(), "ann", None, Some(false)).unwrap();
+        assert_eq!(store.agents(&ann).unwrap()[0].access, Access::No);
+        store
+            .update_agent(&sys(), "ann-bot", Some(Access::Default), None)
+            .unwrap();
 
         // An agent given away leaves its old owner's rules, and its old token.
         store.update_user(&sys(), "ann", None, Some(true)).unwrap();

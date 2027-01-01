@@ -112,22 +112,29 @@ impl Shared {
     /// Replaces the policy. Every decision made after this returns uses the new one,
     /// including the next request on a tunnel that is already open.
     pub fn set_policy(&self, policy: Policy) {
-        // What a deleted agent did is not shown to whoever takes its name next.
-        self.forget(|agent| policy.agent(agent).is_none());
+        self.replace(policy, |_| false);
+    }
+
+    /// Replaces the policy and drops the recorded activity of the agents `gone`
+    /// says yes to, and of agents the new policy does not have.
+    ///
+    /// What an agent did is not shown to whoever takes its name, or the agent,
+    /// next. The list is locked across the change, and `record` keeps nothing from
+    /// an agent that is not in the policy in force with the token it used, so a
+    /// tunnel that is still closing cannot add to it afterwards.
+    pub fn replace(&self, policy: Policy, gone: impl Fn(&str) -> bool) {
+        let mut events = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        events.retain(|event| policy.agent(&event.agent).is_some() && !gone(&event.agent));
         *self
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
+        drop(events);
         // After the policy is in place, so that whoever wakes sees the new one.
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    /// Drops the recorded activity of the agents `gone` says yes to.
-    pub fn forget(&self, gone: impl Fn(&str) -> bool) {
-        self.activity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|event| !gone(&event.agent));
     }
 
     /// How many times the policy has changed.
@@ -165,6 +172,11 @@ impl Shared {
             .activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Asked with the list locked: see `replace`.
+        let current = self.policy().agent(&agent.name);
+        if current.is_none_or(|now| now.token.to_hex() != agent.token.to_hex()) {
+            return;
+        }
         if events.len() == ACTIVITY_LIMIT {
             events.pop_front();
         }

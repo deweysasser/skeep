@@ -466,6 +466,10 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// The most groups one identity may carry, and the longest name of one.
+pub const MAX_GROUPS: usize = 256;
+pub const MAX_GROUP_BYTES: usize = 128;
+
 /// Checks an ID token and returns who it is for.
 ///
 /// The signature is checked first, against a key the provider publishes and with an
@@ -559,14 +563,20 @@ pub fn verify(
         .as_str()
         .filter(|_| claims["email_verified"].as_bool() == Some(true))
         .filter(|e| !e.is_empty() && e.len() <= 255 && !e.chars().any(char::is_control));
-    let groups = claims["groups"].as_array().map_or_else(Vec::new, |groups| {
-        groups
-            .iter()
-            .filter_map(Value::as_str)
-            .take(256)
-            .map(str::to_string)
-            .collect()
-    });
+    // All of the groups or no sign-in. Rules are written about groups, and one
+    // left out here would be a deny rule that does not apply.
+    let mut groups = Vec::new();
+    if let Some(claimed) = claims["groups"].as_array() {
+        if claimed.len() > MAX_GROUPS {
+            return Err(because("it carries more groups than are kept"));
+        }
+        for group in claimed {
+            match group.as_str() {
+                Some(group) if group.len() <= MAX_GROUP_BYTES => groups.push(group.to_string()),
+                _ => return Err(because("it carries a group that is not a short name")),
+            }
+        }
+    }
     Ok(Identity {
         subject: subject.to_string(),
         email: email.map(str::to_string),
@@ -691,6 +701,22 @@ mod tests {
         assert_eq!(who.email.as_deref(), Some("a@example.com"));
         assert_eq!(who.groups, ["staff", "skeep-admins"]);
         assert_eq!(who.label(), "a@example.com");
+    }
+
+    #[test]
+    fn groups_are_all_kept_or_the_token_is_refused() {
+        let signer = Signer::new("k1");
+        let with = |groups: Value| {
+            let mut c = claims();
+            c["groups"] = groups;
+            check(&signer.token(&c), &keys(&signer))
+        };
+        let many = |n: usize| json!((0..n).map(|n| format!("g{n}")).collect::<Vec<_>>());
+        assert_eq!(with(many(MAX_GROUPS)).unwrap().groups.len(), MAX_GROUPS);
+        assert!(with(many(MAX_GROUPS + 1)).is_err());
+        assert!(with(json!(["staff", 7])).is_err());
+        assert!(with(json!(["g".repeat(MAX_GROUP_BYTES + 1)])).is_err());
+        assert_eq!(with(Value::Null).unwrap().groups.len(), 0);
     }
 
     #[test]
