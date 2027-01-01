@@ -11,7 +11,7 @@ use std::sync::Arc;
 use http::Method;
 use http::header::{HeaderName, HeaderValue};
 
-use crate::net::{Cidr, Host, HostPattern, canonical, is_public};
+use crate::net::{Cidr, Host, HostPattern, canonical, is_local, is_public};
 use crate::secret::{Secret, TokenHash};
 
 /// Everything the data plane needs to judge a request.
@@ -189,14 +189,15 @@ impl Policy {
         {
             return Decision::Deny(format!("denied by rule {}", i + 1));
         }
-        // A rule that allows a name allows it where the name is public. Whoever
-        // answers for the name chooses the address, and could choose this machine
-        // or one beside it; a private address is opened by a rule about addresses.
-        let public = is_public(addr);
+        // An allow rule for a name is how a private service is opened, so it holds
+        // wherever the name resolves, but for this machine and the link it is on:
+        // whoever answers for the name chooses the address, and those are never
+        // what a name was allowed for. A rule about addresses opens them.
+        let local = is_local(addr);
         let allowed = self
             .rules
             .iter()
-            .position(|r| r.action == Action::Allow && applies(r) && (public || r.by_address()));
+            .position(|r| r.action == Action::Allow && applies(r) && !(local && r.by_name()));
         match agent.binding_for(host, port) {
             Some(any_address) if any_address || is_public(addr) || allowed.is_some() => {
                 return Decision::Intercept;
@@ -257,11 +258,11 @@ impl Policy {
 }
 
 impl Rule {
-    /// Whether the rule names addresses and not a name.
-    fn by_address(&self) -> bool {
+    /// Whether the rule is about a name and not about addresses.
+    fn by_name(&self) -> bool {
         matches!(
             self.target,
-            Target::Cidr(_) | Target::Host(HostPattern::Exact(Host::Ip(_)))
+            Target::Host(HostPattern::Under(_) | HostPattern::Exact(Host::Name(_)))
         )
     }
 
@@ -271,6 +272,7 @@ impl Rule {
             // wrote it (IPv4-mapped, NAT64) and whatever name resolved to it.
             Target::Host(HostPattern::Exact(Host::Ip(ip))) => canonical(*ip) == canonical(addr),
             Target::Host(pattern) => pattern.matches(host),
+            Target::Cidr(cidr) if self.action == Action::Deny => cidr.covers(addr),
             Target::Cidr(cidr) => cidr.contains(addr),
         };
         target
@@ -740,23 +742,59 @@ mod tests {
             policy.decide(&a, &host("box"), ip("10.1.1.1"), 23),
             Decision::Deny(_)
         ));
-        // A rule for a name opens the name where it is public, and not at whatever
-        // private address its owner points it to.
-        assert_eq!(
-            policy.decide(&a, &host("nas.lan"), ip("93.184.216.34"), 445),
-            Decision::Passthrough(Reason::Rule(1))
-        );
-        for private in ["192.168.1.5", "127.0.0.1", "169.254.169.254"] {
-            assert!(matches!(
-                policy.decide(&a, &host("nas.lan"), ip(private), 445),
-                Decision::Deny(_)
-            ));
+        // A rule for a name opens the name wherever it is.
+        for addr in ["93.184.216.34", "192.168.1.5"] {
+            assert_eq!(
+                policy.decide(&a, &host("nas.lan"), ip(addr), 445),
+                Decision::Passthrough(Reason::Rule(1))
+            );
         }
-        // With a rule for the address as well, it is open.
+        assert!(matches!(
+            policy.decide(&a, &host("nas.example"), ip("192.168.1.5"), 445),
+            Decision::Deny(_)
+        ));
+        // But never at this machine or on its link, which only a rule about
+        // addresses opens.
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&a, &host("nas.lan"), ip(addr), 445),
+                    Decision::Deny(_)
+                ),
+                "{addr}"
+            );
+        }
+        let by_address =
+            Policy::new(vec![], vec![rule(Action::Allow, "127.0.0.0/8", None)]).unwrap();
         assert_eq!(
-            policy.decide(&a, &host("nas.lan"), ip("10.1.1.1"), 22),
+            by_address.decide(&a, &host("nas.lan"), ip("127.0.0.1"), 445),
             Decision::Passthrough(Reason::Rule(0))
         );
+    }
+
+    #[test]
+    fn an_ipv6_range_denies_what_is_written_in_it_and_allows_only_what_is_there() {
+        let a = agent("a", true, vec![]);
+        // A private IPv4 address, written as the IPv6 address a NAT64 gateway uses.
+        let wrapped = ip("64:ff9b::a00:1");
+        let public = ip("64:ff9b::808:808");
+        let allow = Policy::new(vec![], vec![rule(Action::Allow, "::/0", None)]).unwrap();
+        assert!(matches!(
+            allow.decide(&a, &host("x.example.com"), wrapped, 443),
+            Decision::Deny(_)
+        ));
+        let deny = Policy::new(vec![], vec![rule(Action::Deny, "::/0", None)]).unwrap();
+        assert!(matches!(
+            deny.decide(&a, &host("x.example.com"), public, 443),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

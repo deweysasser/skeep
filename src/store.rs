@@ -1283,6 +1283,32 @@ impl Store {
         Ok(policy)
     }
 
+    /// Whether any rule or any sharing is by group.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn uses_groups(&self) -> anyhow::Result<bool> {
+        if self
+            .db
+            .prepare("SELECT 1 FROM secret_group LIMIT 1")?
+            .exists([])?
+        {
+            return Ok(true);
+        }
+        let specs: Vec<String> = self
+            .db
+            .prepare("SELECT spec FROM rule")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for spec in specs {
+            if from_json::<RawRule>(&spec)?.groups.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Forgets the groups a user had at their last sign-in. A sign-in that says
     /// nothing of groups is refused while the person has some, so that they cannot
     /// drop them; this is how an administrator lets such a person back in.
@@ -2546,6 +2572,79 @@ mod tests {
         assert!(store.delete_rule(&ann, mixed).is_err());
         store.delete_rule(&ann, id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two people of a household may each use their own key for a service inside the
+    /// network; a third, who has an agent and may make secrets, may not reach it.
+    #[test]
+    fn a_rule_for_a_group_by_name_opens_a_private_service_to_its_members_only() {
+        let (dir, mut store, ann, bob) = peopled("users-rule-by-name");
+        store.sign_in("sue", "sue@example.com", false, &[]).unwrap();
+        store.update_user(&sys(), "sue", Some(true), None).unwrap();
+        let sue = Who::user("user:sue", "sue", false);
+        for id in ["ann", "bob"] {
+            store.sign_in(id, id, false, &["residents".into()]).unwrap();
+        }
+        let mut policy = None;
+        for (who, name) in [(&ann, "ann"), (&bob, "bob"), (&sue, "sue")] {
+            let key = format!("{name}-ha");
+            store
+                .put_secret(
+                    who,
+                    &key,
+                    Some(&secret("v")),
+                    Some(&[binding("ha.example.org")]),
+                )
+                .unwrap();
+            let made = store.create_agent(who, &format!("{name}-claw"), Access::Default, &[key]);
+            policy = Some(made.unwrap().1);
+        }
+        let host = crate::net::Host::parse("ha.example.org").unwrap();
+        let lan: std::net::IpAddr = "10.0.0.20".parse().unwrap();
+        let decide = |policy: &Policy, bot: &str| {
+            let agent = policy.agent(bot).unwrap();
+            policy.decide(&agent, &host, lan, 443)
+        };
+        // A secret of one's own is not a way into the network.
+        for bot in ["ann-claw", "bob-claw", "sue-claw"] {
+            let decision = decide(policy.as_ref().unwrap(), bot);
+            assert!(
+                matches!(decision, crate::policy::Decision::Deny(_)),
+                "{bot}"
+            );
+        }
+        // Nor is a rule of one's own, without leave to make them.
+        let rule = RawRule {
+            action: crate::config::RawAction::Allow,
+            host: Some("ha.example.org".into()),
+            cidr: None,
+            ports: Some(vec![443]),
+            agents: Some(vec!["sue-claw".into()]),
+            users: None,
+            groups: None,
+        };
+        assert!(matches!(
+            store.add_rule(&sue, &rule),
+            Err(Error::Forbidden(_))
+        ));
+        let for_residents = RawRule {
+            agents: None,
+            groups: Some(vec!["residents".into()]),
+            ..rule
+        };
+        let (_, policy) = store.add_rule(&sys(), &for_residents).unwrap();
+        for bot in ["ann-claw", "bob-claw"] {
+            assert_eq!(
+                decide(&policy, bot),
+                crate::policy::Decision::Intercept,
+                "{bot}"
+            );
+        }
+        assert!(matches!(
+            decide(&policy, "sue-claw"),
+            crate::policy::Decision::Deny(_)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

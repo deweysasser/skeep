@@ -419,7 +419,10 @@ impl Manage {
         };
         let admin = oidc.is_admin(&who);
         let label = who.label().to_string();
-        let user = match self.record(&who, admin).await {
+        // A token that says nothing of groups is not one that says there are none.
+        // Where groups decide anything, it is not enough to sign in with.
+        let expected = oidc.settings().admin_group.is_some();
+        let user = match self.record(&who, admin, expected).await {
             Ok(user) => user,
             Err((status, why)) => return refused(status, why),
         };
@@ -476,6 +479,7 @@ impl Manage {
         self: &Arc<Self>,
         who: &crate::oidc::Identity,
         admin: bool,
+        groups_expected: bool,
     ) -> Result<crate::store::UserView, (StatusCode, &'static str)> {
         let manage = self.clone();
         let (id, label, groups, claimed) = (
@@ -492,12 +496,25 @@ impl Manage {
             // A person cannot drop their groups, and with them what is denied to
             // those groups, by getting a token that does not mention groups: asking
             // the provider for less is enough to get one.
-            if !claimed && store.user(&id)?.is_some_and(|u| !u.groups.is_empty()) {
+            if !claimed
+                && (groups_expected
+                    || store.uses_groups()?
+                    || store.user(&id)?.is_some_and(|u| !u.groups.is_empty()))
+            {
                 return anyhow::Ok(None);
             }
             let (user, policy) = store.sign_in(&id, &label, admin, &groups)?;
             // Their groups may have changed what their agents hold.
             manage.shared.set_policy(policy);
+            // A session from when they were an administrator does not outlast a
+            // sign-in that finds they are not.
+            if !admin {
+                manage
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|_, s| !(s.person.id == id && s.person.admin));
+            }
             anyhow::Ok(Some(user))
         })
         .await;
@@ -510,8 +527,8 @@ impl Manage {
                 );
                 Err((
                     StatusCode::FORBIDDEN,
-                    "the provider said nothing of your groups this time, and you had some; \
-                     sign in again, or ask an administrator to clear your groups",
+                    "the provider said nothing of your groups, and groups decide things here; \
+                     ask an administrator (the provider may need the groups scope)",
                 ))
             }
             Ok(Err(e)) => {

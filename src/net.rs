@@ -211,16 +211,6 @@ impl Cidr {
     /// as that IPv4 address.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        // An IPv6 range is also about the addresses in it as they are written: a
-        // rule for `::/0` covers `64:ff9b::808:808`, which is judged as IPv4 below.
-        if let (IpAddr::V6(base), IpAddr::V6(raw)) = (self.base, ip) {
-            let mask = u128::MAX
-                .checked_shl(128 - u32::from(self.prefix))
-                .unwrap_or(0);
-            if u128::from(base) & mask == u128::from(raw) & mask {
-                return true;
-            }
-        }
         match (self.base, canonical(ip)) {
             (IpAddr::V4(base), IpAddr::V4(ip)) => {
                 let mask = u32::MAX
@@ -236,6 +226,27 @@ impl Cidr {
             }
             _ => false,
         }
+    }
+}
+
+impl Cidr {
+    /// Whether `ip` is in the range either as the destination it stands for or as
+    /// it is written. For refusing only: a deny rule for `::/0` covers
+    /// `64:ff9b::808:808`, which is an IPv4 destination. To allow by how an address
+    /// is written would let an IPv6 range open the private IPv4 addresses that can
+    /// be written inside it.
+    #[must_use]
+    pub fn covers(&self, ip: IpAddr) -> bool {
+        if self.contains(ip) {
+            return true;
+        }
+        let (IpAddr::V6(base), IpAddr::V6(raw)) = (self.base, ip) else {
+            return false;
+        };
+        let mask = u128::MAX
+            .checked_shl(128 - u32::from(self.prefix))
+            .unwrap_or(0);
+        u128::from(base) & mask == u128::from(raw) & mask
     }
 }
 
@@ -270,6 +281,18 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
         return IpAddr::V4(Ipv4Addr::from(u32::from(s[6]) << 16 | u32::from(s[7])));
     }
     ip
+}
+
+/// Whether `ip` is this machine or on its own link: loopback, unspecified or
+/// link-local, which is where cloud metadata services live.
+#[must_use]
+pub fn is_local(ip: IpAddr) -> bool {
+    match canonical(ip) {
+        IpAddr::V4(v4) => v4.octets()[0] == 0 || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// Whether `ip` is a public address: one positively known to be globally routable.
