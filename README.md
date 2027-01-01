@@ -10,7 +10,8 @@ Design and specification are in [wiki/Design.md](wiki/Design.md) and [wiki/Spec.
 ## Status
 
 Step 1 of the build order in the specification is built: the proxy itself. A first cut of steps 2 and 3 is built
-too: a store, a management API, command-line management and a web UI, for a single administrator.
+too: a store, a management API, command-line management and a web UI, with users who sign in through OIDC and own
+what they make.
 
 Working:
 
@@ -26,14 +27,14 @@ Working:
   send data out through DNS. An agent with `all_access`, or covered by a rule about addresses, still causes lookups.
 
 - **Managed mode** (`[store]` in the configuration): agents, secrets and rules live in SQLite with secret values
-  sealed under a master key, and are changed while the proxy runs through the API, the `skeep agent`, `secret` and
-  `rule` commands, or the UI. A change takes effect on the next request. See "Managed mode" below.
+  sealed under a master key, and are changed while the proxy runs through the API, the `skeep agent`, `secret`,
+  `rule` and `user` commands, or the UI. A change takes effect on the next request. See "Managed mode" below.
 
-Not built yet: users and the admin/user grant model (whoever signs in is an administrator or is refused), API
-tokens beyond the first, TLS on either listener (put the management listener behind a reverse proxy when it is not on
-loopback; agent tokens cross the proxy listener in clear), agent expiry, an OpenAPI document, 1Password and OAuth sources, injection other than by
-header, the server-name check on passthrough connections, per-agent connection limits and idle
-timeouts. WebSocket upgrade through an intercepted connection is written but has no test.
+Not built yet: API tokens beyond the first, and a way to replace that one; TLS on either listener (put the
+management listener behind a reverse proxy when it is not on loopback; agent tokens cross the proxy listener in
+clear); agent expiry; an OpenAPI document; 1Password and OAuth sources; injection other than by header; the
+server-name check on passthrough connections; a limit on the name lookups one agent can cause. WebSocket upgrade
+through an intercepted connection is written but has no test.
 
 ## Try it
 
@@ -126,19 +127,22 @@ administrators named in `[oidc]` are always admitted.
   cannot widen it or put it back.
 - **Limits.** A secret has at most 16 bindings and an agent at most 32 secrets; there is no limit on how many
   agents use one secret. A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules.
-- **Groups cannot be dropped.** A sign-in whose token says nothing of groups is refused while the person has
-  groups on record; an administrator can clear them on the Users page. Set `scopes` in `[oidc]` when the provider
+- **Groups cannot be dropped.** A sign-in whose token says nothing of groups is refused when groups decide
+  anything (`admin_group` is set, or a rule or a share is by group) and while the person has groups on record; an
+  administrator can clear those on the Users page. A provider must then send the claim for everyone, empty for
+  someone in no group. Set `scopes` in `[oidc]` when the provider
   sends groups only if asked (`scopes = ["openid", "email", "profile", "groups"]`).
 - **One provider.** A user is known by the provider's subject. A store with users refuses to start under a
   different `issuer`.
 - **A user's secret and private addresses.** A secret approves its own endpoint. One that belongs to the system
   does so wherever the endpoint is. One that belongs to a user does so for public addresses only; for a private
-  address an allow rule about that address must also cover the agent. An administrator's rule can be for a user
+  address an allow rule must also cover the agent. An administrator's rule can be for a user
   or for a group from the provider (every agent of theirs, now and later; group membership is as of each person's
   last sign-in), so "let Ann reach 10.0.0.5" lets her bind a secret to that machine and no other.
-- **Names and private addresses.** An allow rule for a name opens it where the name is public. Whoever answers
-  for a name chooses its address, so a private address is opened only by a rule about addresses (`cidr`, or an
-  address as `host`).
+- **Names and local addresses.** An allow rule for a name opens it wherever the name resolves, a private address
+  included, but never at loopback or link-local addresses (this machine, and where cloud metadata services
+  live): whoever answers for a name chooses its address. A rule about addresses (`cidr`, or an address as `host`)
+  opens those.
 - **Network access.** A user decides where their agents connect (rules for their own agents, and the yes/no/default
   choice) only when an administrator has allowed them to. Rules for every agent are an administrator's.
 - A user who is no longer admitted cannot sign in, and their session ends at their next request; their agents go
@@ -157,6 +161,12 @@ skeep rule add allow 10.0.0.5 --port 443 --agent claude
 skeep rule add deny '*.example.com'
 skeep rule default deny                                 # agents reach approved endpoints only, unless they say
 skeep agent set claude --all-access default             # yes, no, or follow the default
+skeep user list                                         # who has signed in, with the ids the rest take
+skeep user admit 'id'                                   # also: shut-out, network yes|no, clear-groups, rm
+skeep secret share github --group staff --user 'id'     # who may grant a system secret to their own agents
+skeep secret owner github system                        # or a user's id; likewise `skeep agent owner`
+skeep rule add allow ha.example.org --port 443 --group residents   # every agent of whoever is in the group
+skeep agent set claude --secret 'github:read!'          # a grant that stays whatever the agent's owner holds
 skeep log                                               # what the proxy has just done
 skeep audit                                             # management changes
 ```
@@ -186,6 +196,11 @@ it is no longer allowed; a WebSocket that was opened with a secret is closed by 
   a destination for certain, write the `deny` rule with `cidr`.
 - Anyone who can read the configuration file has the secrets in it. In managed mode, anyone who can read the store
   directory has the master key, and with the API token can grant any secret to an agent of their own.
+- One agent can crowd the others: it can keep the name lookups busy, and fill the list of recent activity (500
+  events) with its own. It cannot take every connection: an agent has at most half of them.
+- A user sees the owner and the bindings of a secret an administrator granted to their agent.
+- The API token is an administrator, is not tied to a person, and cannot yet be replaced without replacing the store's
+  `admin-token` file by hand.
 - Skeep controls only the traffic sent through it. The agent's network must have no other way out.
 
 ## Development

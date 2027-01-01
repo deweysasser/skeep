@@ -63,7 +63,8 @@ The proxy is layered so that every decision is a pure function that can be teste
   `Shared::set_policy` while still holding the store lock.
 - **`oidc.rs`**: authorization code flow with PKCE. `verify` is the pure check of an ID token (signature against the
   provider's keys, RS256 or ES256 only, then issuer, audience, expiry, nonce); `testing::Signer` makes tokens for tests.
-- **`commands/admin.rs`**: `status`, `agent`, `secret`, `rule`, `log`, `audit`. They are API clients and nothing more.
+- **`commands/admin.rs`**: `status`, `agent`, `secret`, `rule`, `user`, `log`, `audit`. They are API clients and
+  nothing more.
 - **`ca.rs`**: loads or creates the CA, mints leaf certificates, caches a `rustls::ServerConfig` per host and protocol.
 - **`proxy.rs`**: the listener. `request` authenticates, then `connect` (or `plain_http`) calls `open`, which resolves
   once, judges each address and connects to the first allowed one. Passthrough is `copy_bidirectional`. `intercept`
@@ -87,6 +88,16 @@ Things that are easy to get wrong here:
   page's CSP allows no inline script.
 - A secret value never goes into an API answer, the audit log or the activity list. A CLI never takes one as an
   argument.
+- A user's secret (`SecretDef.any_address == false`) approves only public addresses; an allow rule is what opens a
+  private one. Do not let a binding alone reach a private address.
+- A grant is the agent's owner's unless an administrator marks it as one that stays (`name!`, `by_admin`). Only
+  those survive the owner no longer holding the secret; `prune_grants` removes the rest in every change.
+- A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
+  widened to every agent.
+- A `Cidr` matches an address as the destination it stands for (`contains`). Only a deny rule also matches the
+  address as written (`covers`).
+- Sign-ins in progress live in a sealed cookie, sessions in memory with a cap per person. Neither may become a table
+  a stranger can fill.
 
 ## Testing
 
