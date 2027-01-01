@@ -1,0 +1,111 @@
+# Concepts
+
+## The parts
+
+- **Agent**: a program that sends its traffic through skeep. It is known by a name and a token, sent as
+  `Proxy-Authorization`. It has an owner.
+- **Secret**: a value and its **bindings**. A binding says where the value goes: a host (`api.github.com` or
+  `*.example.com`), a port, optionally a path and methods, a header, and a format such as `Bearer {secret}`.
+- **Grant**: an agent's use of a secret, optionally for fewer methods than the binding.
+- **Rule**: `allow` or `deny`, for a host name or an address range, optionally for certain ports, agents, users or
+  groups.
+- **User**: a person who signs in through OIDC.
+- **The system**: the owner of whatever an API token makes, and of everything from before there were users.
+
+## How a connection is judged
+
+The agent asks for `host:port`. The first of these that applies decides:
+
+1. A `deny` rule matches: refused.
+2. The agent holds a secret bound to this host and port: **intercepted**. Skeep terminates TLS with its own CA,
+   writes the secret into each request that matches a binding, and forwards over verified TLS.
+3. An `allow` rule matches: **passed through**. Bytes are relayed untouched, so pinned certificates work.
+4. The agent may reach public sites, and the address is public: passed through.
+5. Otherwise: refused.
+
+The name is resolved once, the address is judged, and that address is the one connected to. A name is not looked
+up at all unless something could approve it for that agent.
+
+Step 2 has one condition: a secret that belongs to a **user** approves its endpoint only at a public address. At a
+private address an allow rule must also cover the agent. A secret that belongs to the system approves its endpoint
+wherever it is. See [Private addresses](#private-addresses).
+
+Step 4 has three settings per agent: yes, no, or follow the default. The default is set on the Rules page, with
+`skeep rule default allow|deny`, or as `default_access` in file mode.
+
+Inside an intercepted connection every request is judged again: it must name the host the connection was opened
+to (`421` otherwise), and the secret is written only on a request that matches a binding and a method the grant
+allows. Whatever the agent put in that header is replaced. If the upstream certificate does not verify, nothing is
+sent.
+
+## Methods
+
+A binding and a grant each name the methods they cover: `read` (`GET`, `HEAD`, `OPTIONS`), `write` (read, and
+`POST`, `PUT`, `PATCH`, `DELETE`), single methods, or a mix such as `read,DELETE`. Leaving them out means every
+method. The secret is injected only on a method both allow. `TRACE` is never forwarded on an intercepted
+connection.
+
+## Private addresses
+
+"Public sites" never includes private, loopback or link-local addresses. Those are reached only through a rule or
+a secret.
+
+- An allow rule for a **name** opens it wherever the name resolves, a private address included, but never at
+  loopback or link-local addresses or a cloud metadata service: whoever answers for a name chooses its address.
+- An allow rule for **addresses** (`cidr`, or an address as the host) opens exactly those.
+- A user's own secret does not open a private address. This is what stops someone from reaching an internal
+  service by defining a secret for it.
+
+To block a destination for certain, write the `deny` rule with `cidr`: a rule for a name judges the name the agent
+asked for, and the same server may be reachable by another name or by its address.
+
+## Users and ownership
+
+- An agent, a secret or a rule belongs to the user who made it. A user sees and changes only their own.
+- **Administrators** are users too: what they make is theirs. They also see and may change everything, and may
+  give an agent or a secret to another owner, including the system.
+- Someone new waits until an administrator admits them. Someone shut out cannot sign in; their agents go on
+  working until they are deleted. Deleting a user deletes their agents, secrets and rules.
+- A user is known by the provider's subject. A store with users refuses to start under a different `issuer`.
+- Groups are the provider's `groups` claim as of the person's last sign-in. Where groups decide anything (an
+  administrators' group, a rule or a share by group), a sign-in that says nothing of groups is refused, so that
+  nobody sheds a group by asking the provider for less. An administrator can clear a person's recorded groups.
+- Someone taken off the administrators' list loses, at the next start or at their next sign-in, what only an
+  administrator may set for their own agents.
+
+## Sharing and grants
+
+- Only a **system** secret is shared: with every user, with named users, or with groups. Whoever it is shared with
+  **holds** it: they may grant it to their own agents, and cannot change it. Take it back and it leaves their
+  agents at once.
+- A grant is the agent's owner's: they must hold the secret, and the grant goes when they stop.
+- An administrator may instead make a grant that **stays** whatever the owner holds (the "Stays" box; `name!` or
+  `name:read!` in the CLI and the API), for any secret and any agent. The owner may withdraw such a grant, and
+  cannot widen it or put it back.
+- Once a secret is granted to an agent that is not its owner's, only an administrator may change its value or
+  where it is sent.
+- An administrator does not put a value into a secret that is a user's. Make it the system's first.
+
+## Who may define network access
+
+A user writes rules for their own agents, and sets whether they may reach public sites, only when an administrator
+has allowed that user to (`skeep user network <id> yes`, or the Users page). Rules for every agent, for users and
+for groups are an administrator's.
+
+A rule for a user or a group covers every agent of theirs, now and later. To restrict a person, write the rule for
+the user or a group: a rule for one agent says nothing of the next agent they make. A user cannot delete an agent
+that someone else's rule names.
+
+## When a change takes effect
+
+At the next request. An intercepted connection is judged again at each request. A passed-through connection, or a
+WebSocket inside an intercepted one, is judged again when the policy changes and closed if it is no longer
+allowed; a WebSocket opened with a secret is closed by any change to the policy.
+
+## Limits
+
+- A secret has at most 16 bindings; an agent at most 32 secrets. Any number of agents may use one secret.
+- A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules.
+- A secret's value is at most 64 KiB; a binding's path 1024 bytes.
+- An agent holds at most half of the proxy's connections (`max_connections`, 1024 by default).
+- A session lasts 12 hours and does not survive a restart. A person has at most 8.

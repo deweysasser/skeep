@@ -1,0 +1,38 @@
+# skeep
+
+> skeep ("secrets keeper") is an egress proxy for AI agents. An agent sends its HTTP and HTTPS traffic through it
+> as an ordinary forward proxy. Skeep adds credentials to the requests the agent is allowed to make, so the agent
+> uses a secret without holding it, and refuses connections to anything that has not been approved. It is one
+> Rust binary with a SQLite store, a management API under `/api/v1/`, a command line and a web UI; people sign in
+> through OIDC. Licence: AGPL-3.0.
+
+Things to know before using or changing it:
+
+- An agent authenticates to the proxy with `Proxy-Authorization: Basic <name>:<token>` and must trust skeep's CA
+  certificate (`ca.pem`), because skeep terminates TLS for hosts it injects a secret into.
+- A connection is refused unless a secret, an allow rule or "may reach public sites" approves it. Private
+  addresses are never public.
+- No command or API call returns a secret's value. An agent's token is shown once, when it is made or replaced.
+- The management API takes `Authorization: Bearer <token>`; the token is in `data/admin-token`.
+- In the CLI and the API a grant is written `name`, `name:read`, `name:GET,POST`, and `name!` for a grant that
+  stays whatever the agent's owner holds.
+
+## Docs
+
+- [Getting started](docs/getting-started.md): configuration, OIDC, first secret and agent, pointing an agent at the proxy
+- [Concepts](docs/concepts.md): how a connection is judged, methods, private addresses, users, sharing, grants, limits
+- [Recipes](docs/recipes.md): common setups as commands
+- [Command line](docs/cli.md): every `skeep` command
+- [API](docs/api.md): routes, bodies and answers of the management API
+- [Security model](docs/security.md): what skeep holds to and what it does not protect against
+- [Example configuration](skeep.example.toml): every setting of `skeep.toml`
+
+## Working on the code
+
+- [CLAUDE.md](CLAUDE.md): code layout, invariants that are easy to break, how to test
+- [README-TEMPLATE.md](README-TEMPLATE.md): logging, metrics, exit codes, CI and releases, from the program template
+
+## Optional
+
+- [Design](wiki/Design.md): intent and decisions
+- [Specification](wiki/Spec.md): a fuller draft, with what is planned and not built
