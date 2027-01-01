@@ -75,8 +75,9 @@ pub enum AgentCommand {
         #[arg(long)]
         all_access: bool,
         /// A secret to grant; repeat for more. `NAME:read`, `NAME:write` or `NAME:GET,POST`
-        /// limits the methods it is used on.
-        #[arg(long = "secret", value_name = "NAME[:METHODS]")]
+        /// limits the methods it is used on. `!` after it (`NAME!`, `NAME:read!`) makes a
+        /// grant that stays whatever the agent's owner holds.
+        #[arg(long = "secret", value_name = "NAME[:METHODS][!]")]
         secrets: Vec<String>,
     },
     /// Change what an agent is granted. What is not named is kept.
@@ -88,7 +89,9 @@ pub enum AgentCommand {
         all_access: Option<String>,
         /// The secrets it is to have, replacing the current set; repeat for more.
         /// `NAME:read`, `NAME:write` or `NAME:GET,POST` limits the methods it is used on.
-        #[arg(long = "secret", value_name = "NAME[:METHODS]")]
+        /// `!` after it (`NAME!`, `NAME:read!`) makes a grant that stays whatever the
+        /// agent's owner holds; `agent list` shows such grants the same way.
+        #[arg(long = "secret", value_name = "NAME[:METHODS][!]")]
         secrets: Vec<String>,
         /// Take every secret away.
         #[arg(long, conflicts_with = "secrets")]
@@ -96,6 +99,8 @@ pub enum AgentCommand {
     },
     /// Replace an agent's token. The old one stops working.
     Token { name: String },
+    /// Give an agent to a user, by their id from `user list`, or to `system`.
+    Owner { name: String, owner: String },
     /// Delete an agent.
     Rm { name: String },
 }
@@ -147,6 +152,30 @@ pub enum SecretCommand {
         #[arg(long, conflicts_with_all = ["value_file", "value_env"])]
         keep_value: bool,
     },
+    /// Say who a system secret is shared with. Whoever it is shared with may grant
+    /// it to their own agents. What is not named is kept.
+    Share {
+        name: String,
+        /// Share it with every user, or stop: `yes` or `no`.
+        #[arg(long, value_name = "yes|no", value_parser = ["yes", "no"])]
+        everyone: Option<String>,
+        /// The users it is shared with, replacing the current set, by id from
+        /// `user list`; repeat for more.
+        #[arg(long = "user", value_name = "ID")]
+        users: Vec<String>,
+        /// Share it with no named user.
+        #[arg(long, conflicts_with = "users")]
+        no_users: bool,
+        /// The groups it is shared with, replacing the current set; repeat for more.
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
+        /// Share it with no group.
+        #[arg(long, conflicts_with = "groups")]
+        no_groups: bool,
+    },
+    /// Give a secret to a user, by their id from `user list`, or to `system`.
+    /// Only a system secret can be shared.
+    Owner { name: String, owner: String },
     /// Delete a secret. Agents granted it lose it.
     Rm { name: String },
 }
@@ -177,6 +206,12 @@ pub enum RuleCommand {
         /// Only this agent; repeat for more.
         #[arg(long = "agent", value_name = "NAME")]
         agents: Vec<String>,
+        /// Every agent of this user, by id from `user list`; repeat for more.
+        #[arg(long = "user", value_name = "ID")]
+        users: Vec<String>,
+        /// Every agent of whoever is in this group; repeat for more.
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
     },
     /// Delete a rule by its id.
     Rm { id: i64 },
@@ -186,6 +221,35 @@ pub enum RuleCommand {
         #[arg(value_parser = ["allow", "deny"])]
         action: Option<String>,
     },
+}
+
+/// Manage the people who sign in. Each is known by the id the provider gives them.
+#[derive(Debug, Clone, Args)]
+pub struct UserArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[command(subcommand)]
+    pub command: UserCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum UserCommand {
+    /// List everyone who has signed in, with their ids and how they stand.
+    List,
+    /// Let in someone who is waiting.
+    Admit { id: String },
+    /// Shut someone out. Their agents go on working until they are deleted.
+    ShutOut { id: String },
+    /// Say whether someone may define network access for their own agents.
+    Network {
+        id: String,
+        #[arg(value_parser = ["yes", "no"])]
+        allowed: String,
+    },
+    /// Forget the groups someone had at their last sign-in.
+    ClearGroups { id: String },
+    /// Delete someone, with their agents, secrets and rules.
+    Rm { id: String },
 }
 
 /// Show what the proxy has just done, newest first.
@@ -227,6 +291,21 @@ impl ApiArgs {
     fn named(kind: &str, name: &str) -> anyhow::Result<String> {
         crate::config::check_name(name)?;
         Ok(format!("{kind}/{name}"))
+    }
+
+    /// A path for one user. An id is whatever the provider made it, so every byte
+    /// that could mean something in a path is escaped.
+    fn user(id: &str) -> String {
+        use std::fmt::Write as _;
+        let mut path = String::from("users/");
+        for byte in id.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                path.push(char::from(byte));
+            } else {
+                let _ = write!(path, "%{byte:02X}");
+            }
+        }
+        path
     }
 
     /// Sends one request and returns the answer, or the API's own error message.
@@ -353,6 +432,63 @@ fn credentials(out: &mut dyn Write, c: &Value) -> std::io::Result<()> {
     )
 }
 
+/// An owner as shown: a user's id, or `system`.
+fn owner(value: &Value) -> String {
+    if value.is_null() {
+        "system".into()
+    } else {
+        text(value)
+    }
+}
+
+/// The body that gives something to `owner`, where `system` is no user.
+fn owned_by(owner: &str) -> Value {
+    if owner == "system" {
+        json!({ "owner": null })
+    } else {
+        json!({ "owner": owner })
+    }
+}
+
+/// Who a secret is shared with, in words.
+fn shared_with(secret: &Value) -> String {
+    let list = |key: &str, what: &str| {
+        secret[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{what}{}", text(v)))
+            .collect::<Vec<_>>()
+    };
+    let mut with = Vec::new();
+    if secret["shared"] == json!(true) {
+        with.push("everyone".to_string());
+    }
+    with.extend(list("users", ""));
+    with.extend(list("groups", "group "));
+    with.join(", ")
+}
+
+/// Whom a rule is for, in words.
+fn rule_scope(rule: &Value) -> String {
+    let list = |key: &str, what: &str| {
+        rule[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{what}{}", text(v)))
+            .collect::<Vec<_>>()
+    };
+    let mut scope = list("agents", "");
+    scope.extend(list("users", "agents of "));
+    scope.extend(list("groups", "agents of group "));
+    if scope.is_empty() {
+        "every agent".into()
+    } else {
+        scope.join(", ")
+    }
+}
+
 fn describe_binding(b: &Value) -> String {
     let methods = text(&b["methods"]);
     format!(
@@ -400,9 +536,14 @@ impl AgentArgs {
                 let answer = api.call(Method::GET, "agents", None).await?;
                 show(ctx, api, &answer, |out, a| {
                     let rows = rows(a, |a| {
-                        vec![text(&a["name"]), text(&a["access"]), text(&a["secrets"])]
+                        vec![
+                            text(&a["name"]),
+                            owner(&a["owner"]),
+                            text(&a["access"]),
+                            text(&a["secrets"]),
+                        ]
                     });
-                    table(out, &["AGENT", "ALL-ACCESS", "SECRETS"], &rows)
+                    table(out, &["AGENT", "OWNER", "ALL-ACCESS", "SECRETS"], &rows)
                 })
             }
             AgentCommand::Add {
@@ -447,6 +588,13 @@ impl AgentArgs {
                 let answer = api.call(Method::POST, &path, None).await?;
                 show(ctx, api, &answer, credentials)
             }
+            AgentCommand::Owner { name, owner } => {
+                let path = format!("{}/owner", ApiArgs::named("agents", name)?);
+                let answer = api.call(Method::PUT, &path, Some(owned_by(owner))).await?;
+                show(ctx, api, &answer, |out, _| {
+                    writeln!(out, "{name} now belongs to {owner}")
+                })
+            }
             AgentCommand::Rm { name } => {
                 let answer = api
                     .call(Method::DELETE, &ApiArgs::named("agents", name)?, None)
@@ -482,6 +630,26 @@ fn read_value(file: Option<&PathBuf>, env: Option<&String>) -> anyhow::Result<Ze
 }
 
 impl SecretArgs {
+    /// Changes who a system secret is shared with.
+    async fn share(
+        &self,
+        ctx: &Context,
+        name: &str,
+        body: serde_json::Map<String, Value>,
+    ) -> anyhow::Result<()> {
+        if body.is_empty() {
+            bail!("nothing to change: give --everyone, --user, --group, --no-users or --no-groups");
+        }
+        let path = format!("{}/sharing", ApiArgs::named("secrets", name)?);
+        let answer = self
+            .api
+            .call(reqwest::Method::PUT, &path, Some(body.into()))
+            .await?;
+        show(ctx, &self.api, &answer, |out, _| {
+            writeln!(out, "updated {name}")
+        })
+    }
+
     async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
         use reqwest::Method;
         let api = &self.api;
@@ -493,9 +661,22 @@ impl SecretArgs {
                         let bindings: Vec<String> = s["bindings"]
                             .as_array()
                             .map_or_else(Vec::new, |b| b.iter().map(describe_binding).collect());
-                        vec![text(&s["name"]), bindings.join("; "), text(&s["agents"])]
+                        vec![
+                            text(&s["name"]),
+                            owner(&s["owner"]),
+                            shared_with(s),
+                            bindings.join("; "),
+                            text(&s["agents"]),
+                        ]
                     });
-                    table(out, &["SECRET", "INJECTED INTO", "GRANTED TO"], &rows)
+                    let head = [
+                        "SECRET",
+                        "OWNER",
+                        "SHARED WITH",
+                        "INJECTED INTO",
+                        "GRANTED TO",
+                    ];
+                    table(out, &head, &rows)
                 })
             }
             SecretCommand::Set {
@@ -534,6 +715,33 @@ impl SecretArgs {
                 let answer = api.call(Method::PUT, &url, Some(body.into())).await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "saved {name}"))
             }
+            SecretCommand::Share {
+                name,
+                everyone,
+                users,
+                no_users,
+                groups,
+                no_groups,
+            } => {
+                let mut body = serde_json::Map::new();
+                if let Some(everyone) = everyone {
+                    body.insert("shared".into(), json!(everyone == "yes"));
+                }
+                if *no_users || !users.is_empty() {
+                    body.insert("users".into(), json!(users));
+                }
+                if *no_groups || !groups.is_empty() {
+                    body.insert("groups".into(), json!(groups));
+                }
+                self.share(ctx, name, body).await
+            }
+            SecretCommand::Owner { name, owner } => {
+                let path = format!("{}/owner", ApiArgs::named("secrets", name)?);
+                let answer = api.call(Method::PUT, &path, Some(owned_by(owner))).await?;
+                show(ctx, api, &answer, |out, _| {
+                    writeln!(out, "{name} now belongs to {owner}")
+                })
+            }
             SecretCommand::Rm { name } => {
                 let answer = api
                     .call(Method::DELETE, &ApiArgs::named("secrets", name)?, None)
@@ -565,10 +773,10 @@ impl RuleArgs {
                             text(&r["action"]),
                             format!("{}{}", text(&r["host"]), text(&r["cidr"])),
                             or(&r["ports"], "any"),
-                            or(&r["agents"], "every agent"),
+                            rule_scope(r),
                         ]
                     });
-                    table(out, &["ID", "ACTION", "TARGET", "PORTS", "AGENTS"], &rows)
+                    table(out, &["ID", "ACTION", "TARGET", "PORTS", "FOR"], &rows)
                 })
             }
             RuleCommand::Add {
@@ -576,6 +784,8 @@ impl RuleArgs {
                 target,
                 ports,
                 agents,
+                users,
+                groups,
             } => {
                 // An address or a range is a cidr rule; anything else is a host name.
                 let is_range = target.contains('/') || target.parse::<std::net::IpAddr>().is_ok();
@@ -586,6 +796,12 @@ impl RuleArgs {
                 }
                 if !agents.is_empty() {
                     rule["agents"] = json!(agents);
+                }
+                if !users.is_empty() {
+                    rule["users"] = json!(users);
+                }
+                if !groups.is_empty() {
+                    rule["groups"] = json!(groups);
                 }
                 let answer = api.call(Method::POST, "rules", Some(rule)).await?;
                 show(ctx, api, &answer, |out, r| {
@@ -618,6 +834,76 @@ impl RuleArgs {
                 })
             }
         }
+    }
+}
+
+impl UserArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let api = &self.api;
+        let (method, path, body, done) = match &self.command {
+            UserCommand::List => {
+                let answer = api.call(Method::GET, "users", None).await?;
+                return show(ctx, api, &answer, |out, u| {
+                    let yes = |v: &Value| if *v == json!(true) { "yes" } else { "no" }.to_string();
+                    let rows = rows(u, |u| {
+                        vec![
+                            text(&u["id"]),
+                            text(&u["label"]),
+                            yes(&u["admitted"]),
+                            yes(&u["rules"]),
+                            text(&u["groups"]),
+                            text(&u["agents"]),
+                            text(&u["secrets"]),
+                        ]
+                    });
+                    let head = [
+                        "ID", "NAME", "ADMITTED", "NETWORK", "GROUPS", "AGENTS", "SECRETS",
+                    ];
+                    table(out, &head, &rows)
+                });
+            }
+            UserCommand::Admit { id } => {
+                let body = json!({ "admitted": true });
+                (
+                    Method::PUT,
+                    ApiArgs::user(id),
+                    Some(body),
+                    format!("admitted {id}"),
+                )
+            }
+            UserCommand::ShutOut { id } => {
+                let body = json!({ "admitted": false });
+                (
+                    Method::PUT,
+                    ApiArgs::user(id),
+                    Some(body),
+                    format!("shut out {id}"),
+                )
+            }
+            UserCommand::Network { id, allowed } => {
+                let body = json!({ "rules": allowed == "yes" });
+                let done = format!("{id} may define network access: {allowed}");
+                (Method::PUT, ApiArgs::user(id), Some(body), done)
+            }
+            UserCommand::ClearGroups { id } => {
+                let path = format!("{}/groups", ApiArgs::user(id));
+                (
+                    Method::DELETE,
+                    path,
+                    None,
+                    format!("cleared the groups of {id}"),
+                )
+            }
+            UserCommand::Rm { id } => (
+                Method::DELETE,
+                ApiArgs::user(id),
+                None,
+                format!("deleted {id}"),
+            ),
+        };
+        let answer = api.call(method, &path, body).await?;
+        show(ctx, api, &answer, |out, _| writeln!(out, "{done}"))
     }
 }
 
@@ -727,6 +1013,7 @@ runs! {
     AgentArgs => "agent",
     SecretArgs => "secret",
     RuleArgs => "rule",
+    UserArgs => "user",
     LogArgs => "log",
     AuditArgs => "audit",
 }
