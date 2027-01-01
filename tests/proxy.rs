@@ -690,6 +690,53 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     let admin = Some(admin_token.as_str());
     let port = upstream.port();
 
+    // The documentation for programs is served to anyone, and every page it names is there.
+    let http = reqwest::Client::new();
+    let index = http.get(format!("{base}/llms.txt")).send().await.unwrap();
+    assert_eq!(index.status(), 200);
+    assert!(
+        index.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let index = index.text().await.unwrap();
+    assert!(index.starts_with("# skeep"));
+    assert!(
+        !index.contains("CLAUDE.md"),
+        "the index links files that are not served"
+    );
+    for page in [
+        "docs/getting-started.md",
+        "docs/api.md",
+        "skeep.example.toml",
+    ] {
+        assert!(
+            index.contains(&format!("]({page})")),
+            "{page} is not in the index"
+        );
+        let got = http.get(format!("{base}/{page}")).send().await.unwrap();
+        assert_eq!(got.status(), 200, "{page}");
+    }
+    let root = http
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        root.contains(r#"href="/llms.txt""#),
+        "the page does not link the index"
+    );
+    let gone = http
+        .get(format!("{base}/docs/../Cargo.toml"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+
     // Nothing without a token, and nothing with a wrong one.
     assert_eq!(
         manage(&base, None, Method::GET, "agents", None).await.0,

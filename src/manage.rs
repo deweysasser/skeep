@@ -55,6 +55,55 @@ const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
 const APP_CSS: &str = include_str!("ui/app.css");
 
+/// The repository's index for programs. What is served is its part about using skeep.
+const LLMS_TXT: &str = include_str!("../llms.txt");
+/// Where the index turns from using skeep to working on its code, which an instance does not serve.
+const LLMS_CUT: &str = "\n## Working on the code";
+const MARKDOWN: &str = "text/markdown; charset=utf-8";
+const PLAIN: &str = "text/plain; charset=utf-8";
+/// The pages the index links, each at the path its link leads to from `/llms.txt`.
+const DOCS: &[(&str, &str, &str)] = &[
+    (
+        "/docs/getting-started.md",
+        MARKDOWN,
+        include_str!("../docs/getting-started.md"),
+    ),
+    (
+        "/docs/concepts.md",
+        MARKDOWN,
+        include_str!("../docs/concepts.md"),
+    ),
+    (
+        "/docs/recipes.md",
+        MARKDOWN,
+        include_str!("../docs/recipes.md"),
+    ),
+    ("/docs/cli.md", MARKDOWN, include_str!("../docs/cli.md")),
+    ("/docs/api.md", MARKDOWN, include_str!("../docs/api.md")),
+    (
+        "/docs/security.md",
+        MARKDOWN,
+        include_str!("../docs/security.md"),
+    ),
+    (
+        "/skeep.example.toml",
+        PLAIN,
+        include_str!("../skeep.example.toml"),
+    ),
+    (
+        "/README-TEMPLATE.md",
+        MARKDOWN,
+        include_str!("../README-TEMPLATE.md"),
+    ),
+    ("/LICENSE", PLAIN, include_str!("../LICENSE")),
+];
+
+/// The index as an instance serves it: everything before the part about the code, which links files that are
+/// only in the repository.
+fn llms_txt() -> &'static str {
+    LLMS_TXT.split(LLMS_CUT).next().unwrap_or(LLMS_TXT)
+}
+
 type Reply = Response<Full<Bytes>>;
 
 /// The management service.
@@ -573,7 +622,7 @@ impl Manage {
         reply
     }
 
-    /// What anyone may fetch: the UI and the CA certificate.
+    /// What anyone may fetch: the UI, the CA certificate and the documentation, which is public anyway.
     fn public(&self, method: &Method, path: &str) -> Reply {
         if method != Method::GET {
             return error(StatusCode::METHOD_NOT_ALLOWED, "use GET");
@@ -583,7 +632,11 @@ impl Manage {
             "/app.js" => ("text/javascript; charset=utf-8", APP_JS),
             "/app.css" => ("text/css; charset=utf-8", APP_CSS),
             "/ca.pem" => ("application/x-pem-file", self.ca_pem.as_str()),
-            _ => return error(StatusCode::NOT_FOUND, "there is nothing here"),
+            "/llms.txt" => (PLAIN, llms_txt()),
+            _ => match DOCS.iter().find(|(at, ..)| *at == path) {
+                Some(&(_, kind, body)) => (kind, body),
+                None => return error(StatusCode::NOT_FOUND, "there is nothing here"),
+            },
         };
         let mut reply = Response::new(Full::new(Bytes::copy_from_slice(body.as_bytes())));
         reply
@@ -1031,4 +1084,63 @@ fn finish(mut reply: Reply) -> Reply {
         headers.insert(name, HeaderValue::from_static(value));
     }
     reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The links of one page that lead to another file of this server, as the paths they lead to.
+    fn links(from: &str, text: &str) -> Vec<String> {
+        let dir = &from[..=from.rfind('/').unwrap()];
+        text.split("](")
+            .skip(1)
+            .filter_map(|rest| rest.split(')').next())
+            .map(|link| link.split('#').next().unwrap())
+            .filter(|link| {
+                !link.is_empty() && !link.contains("://") && !link.starts_with("mailto:")
+            })
+            .map(|link| {
+                let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+                for part in link.split('/') {
+                    match part {
+                        ".." => {
+                            parts.pop();
+                        }
+                        "." | "" => {}
+                        part => parts.push(part),
+                    }
+                }
+                format!("/{}", parts.join("/"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_link_in_what_is_served_leads_to_something_served() {
+        let served = llms_txt();
+        assert!(
+            served.len() < LLMS_TXT.len(),
+            "the index has no part about the code to leave out"
+        );
+        assert!(served.contains("## Docs"));
+        let mut pages = vec![("/llms.txt", served)];
+        pages.extend(DOCS.iter().map(|&(at, _, body)| (at, body)));
+        let mut linked = Vec::new();
+        for (at, body) in &pages {
+            for link in links(at, body) {
+                assert!(
+                    pages.iter().any(|(path, _)| *path == link),
+                    "{at} links {link}, which is not served"
+                );
+                linked.push(link);
+            }
+        }
+        for (at, ..) in DOCS {
+            assert!(
+                linked.iter().any(|l| l == at),
+                "{at} is served but nothing links it"
+            );
+        }
+    }
 }

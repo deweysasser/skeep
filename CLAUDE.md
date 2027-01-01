@@ -115,7 +115,9 @@ Things that are easy to get wrong here:
 - `tests/app.rs`, `binary.rs`, `stats.rs`, `logging.rs` are the template's, adapted to the `check` and `token` commands.
 
 `docs/` is what a user reads (getting started, concepts, recipes, CLI, API, security model) and `llms.txt` indexes
-it. When behaviour, a command, a route or a limit changes, change the page that states it in the same commit.
+it. The binary embeds them and the management port serves them to anyone (`/llms.txt`, `/docs/*.md`): the index
+up to its "Working on the code" heading, and the pages in `DOCS` in `manage.rs`. A test fails when a served page
+links a file that is not served, so a new page goes in `DOCS` and in the index together. When behaviour, a command, a route or a limit changes, change the page that states it in the same commit.
 
 `wiki/Design.md` is the source of truth for intent. Read it before proposing architecture, and update it when a design
 decision changes. `wiki/Spec.md` is a draft elaboration of it: much of it is proposal, not decision, and it lists its
