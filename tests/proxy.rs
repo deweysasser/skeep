@@ -298,7 +298,7 @@ fn config(upstream: &Upstream, dir_name: &str) -> String {
     format!(
         r#"
 [upstream]
-extra_ca = ["{ca}"]
+extra_ca = ['{ca}']
 
 [[secret]]
 name = "api-key"
@@ -672,7 +672,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     let skeep = Skeep::start(
         "api",
         &format!(
-            "[upstream]\nextra_ca = [\"{}\"]\n[store]\ndir = \"data\"\n[manage]\nlisten = \"127.0.0.1:0\"\n",
+            "[upstream]\nextra_ca = ['{}']\n[store]\ndir = \"data\"\n[manage]\nlisten = \"127.0.0.1:0\"\n",
             ca.display()
         ),
     );
