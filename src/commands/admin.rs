@@ -1,0 +1,1019 @@
+//! Commands that manage a running skeep through its API: `status`, `agent`, `secret`,
+//! `rule`, `log` and `audit`. They do nothing the API does not offer.
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow, bail};
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::{Context, Run, RunFuture};
+
+/// Environment variable that holds an API token, used in place of the token file.
+const TOKEN_ENV: &str = "SKEEP_API_TOKEN";
+
+/// How to reach the management API.
+#[derive(Debug, Clone, Args)]
+pub struct ApiArgs {
+    /// Address of the management API.
+    #[arg(
+        long,
+        env = "SKEEP_API",
+        default_value = "http://127.0.0.1:3129",
+        global = true
+    )]
+    pub api: String,
+
+    /// File holding an API token. The `SKEEP_API_TOKEN` variable, when set, is used instead.
+    #[arg(
+        long,
+        env = "SKEEP_TOKEN_FILE",
+        default_value = "data/admin-token",
+        global = true
+    )]
+    pub token_file: PathBuf,
+
+    /// Print the API's answer as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Show what the running proxy is and holds.
+#[derive(Debug, Clone, Args)]
+pub struct StatusArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
+/// Print a link that opens the web UI already signed in.
+#[derive(Debug, Clone, Args)]
+pub struct UiArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
+/// Manage agents.
+#[derive(Debug, Clone, Args)]
+pub struct AgentArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[command(subcommand)]
+    pub command: AgentCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AgentCommand {
+    /// List agents and what each is granted.
+    List,
+    /// Create an agent and print its token, which is shown once.
+    Add {
+        name: String,
+        /// Let it reach any public address. Without this it follows the default.
+        #[arg(long)]
+        all_access: bool,
+        /// A secret to grant; repeat for more. `NAME:read`, `NAME:write` or `NAME:GET,POST`
+        /// limits the methods it is used on. `!` after it (`NAME!`, `NAME:read!`) makes a
+        /// grant that stays whatever the agent's owner holds.
+        #[arg(long = "secret", value_name = "NAME[:METHODS][!]")]
+        secrets: Vec<String>,
+    },
+    /// Change what an agent is granted. What is not named is kept.
+    Set {
+        name: String,
+        /// Whether it may reach any public address: `yes`, `no`, or `default` to follow
+        /// the default set with `rule default`.
+        #[arg(long, value_name = "yes|no|default", value_parser = ["yes", "no", "default", "true", "false"])]
+        all_access: Option<String>,
+        /// The secrets it is to have, replacing the current set; repeat for more.
+        /// `NAME:read`, `NAME:write` or `NAME:GET,POST` limits the methods it is used on.
+        /// `!` after it (`NAME!`, `NAME:read!`) makes a grant that stays whatever the
+        /// agent's owner holds; `agent list` shows such grants the same way.
+        #[arg(long = "secret", value_name = "NAME[:METHODS][!]")]
+        secrets: Vec<String>,
+        /// Take every secret away.
+        #[arg(long, conflicts_with = "secrets")]
+        no_secrets: bool,
+    },
+    /// Replace an agent's token. The old one stops working.
+    Token { name: String },
+    /// Give an agent to a user, by their id from `user list`, or to `system`.
+    Owner { name: String, owner: String },
+    /// Delete an agent.
+    Rm { name: String },
+}
+
+/// Manage secrets. A value can be set and replaced, never read.
+#[derive(Debug, Clone, Args)]
+pub struct SecretArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[command(subcommand)]
+    pub command: SecretCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum SecretCommand {
+    /// List secrets, where each is injected and who may use it.
+    List,
+    /// Create a secret, or replace its value or its binding.
+    ///
+    /// The value is read from standard input unless --value-file or --value-env says
+    /// otherwise; it is never taken from the command line. With --host, the binding
+    /// is replaced by the one described. With --keep-value, only the binding changes.
+    Set {
+        name: String,
+        /// Host the secret is sent to: `api.example.com` or `*.example.com`.
+        #[arg(long, requires = "header")]
+        host: Option<String>,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        /// Only for this path and below.
+        #[arg(long)]
+        path: Option<String>,
+        /// Only for this method; repeat for more.
+        #[arg(long = "method", value_name = "METHOD")]
+        methods: Vec<String>,
+        /// Header the secret is written into.
+        #[arg(long, requires = "host")]
+        header: Option<String>,
+        /// The header value, with {secret} where the secret goes.
+        #[arg(long, default_value = "{secret}")]
+        format: String,
+        /// Read the value from this file.
+        #[arg(long, value_name = "FILE")]
+        value_file: Option<PathBuf>,
+        /// Read the value from this environment variable.
+        #[arg(long, value_name = "VAR", conflicts_with = "value_file")]
+        value_env: Option<String>,
+        /// Leave the stored value as it is.
+        #[arg(long, conflicts_with_all = ["value_file", "value_env"])]
+        keep_value: bool,
+    },
+    /// Say who a system secret is shared with. Whoever it is shared with may grant
+    /// it to their own agents. What is not named is kept.
+    Share {
+        name: String,
+        /// Share it with every user, or stop: `yes` or `no`.
+        #[arg(long, value_name = "yes|no", value_parser = ["yes", "no"])]
+        everyone: Option<String>,
+        /// The users it is shared with, replacing the current set, by id from
+        /// `user list`; repeat for more.
+        #[arg(long = "user", value_name = "ID")]
+        users: Vec<String>,
+        /// Share it with no named user.
+        #[arg(long, conflicts_with = "users")]
+        no_users: bool,
+        /// The groups it is shared with, replacing the current set; repeat for more.
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
+        /// Share it with no group.
+        #[arg(long, conflicts_with = "groups")]
+        no_groups: bool,
+    },
+    /// Give a secret to a user, by their id from `user list`, or to `system`.
+    /// Only a system secret can be shared.
+    Owner { name: String, owner: String },
+    /// Delete a secret. Agents granted it lose it.
+    Rm { name: String },
+}
+
+/// Manage network rules.
+#[derive(Debug, Clone, Args)]
+pub struct RuleArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[command(subcommand)]
+    pub command: RuleCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RuleCommand {
+    /// List rules.
+    List,
+    /// Add a rule.
+    Add {
+        /// `allow` or `deny`.
+        #[arg(value_parser = ["allow", "deny"])]
+        action: String,
+        /// A host (`intranet.example`, `*.example.com`) or an address range (`10.0.0.0/8`).
+        target: String,
+        /// Only this port; repeat for more.
+        #[arg(long = "port", value_name = "PORT")]
+        ports: Vec<u16>,
+        /// Only this agent; repeat for more.
+        #[arg(long = "agent", value_name = "NAME")]
+        agents: Vec<String>,
+        /// Every agent of this user, by id from `user list`; repeat for more.
+        #[arg(long = "user", value_name = "ID")]
+        users: Vec<String>,
+        /// Every agent of whoever is in this group; repeat for more.
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
+    },
+    /// Delete a rule by its id.
+    Rm { id: i64 },
+    /// Show or set what an agent may reach when it does not say: `allow` is any public
+    /// address, `deny` is approved endpoints only.
+    Default {
+        #[arg(value_parser = ["allow", "deny"])]
+        action: Option<String>,
+    },
+}
+
+/// Manage the people who sign in. Each is known by the id the provider gives them.
+#[derive(Debug, Clone, Args)]
+pub struct UserArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[command(subcommand)]
+    pub command: UserCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum UserCommand {
+    /// List everyone who has signed in, with their ids and how they stand.
+    List,
+    /// Let in someone who is waiting.
+    Admit { id: String },
+    /// Shut someone out. Their agents go on working until they are deleted.
+    ShutOut { id: String },
+    /// Say whether someone may define network access for their own agents.
+    Network {
+        id: String,
+        #[arg(value_parser = ["yes", "no"])]
+        allowed: String,
+    },
+    /// Forget the groups someone had at their last sign-in.
+    ClearGroups { id: String },
+    /// Delete someone, with their agents, secrets and rules.
+    Rm { id: String },
+}
+
+/// Show what the proxy has just done, newest first.
+#[derive(Debug, Clone, Args)]
+pub struct LogArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// How many events to show.
+    #[arg(short = 'n', long, default_value_t = 30)]
+    pub count: u32,
+}
+
+/// Show management changes, newest first.
+#[derive(Debug, Clone, Args)]
+pub struct AuditArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// How many changes to show.
+    #[arg(short = 'n', long, default_value_t = 30)]
+    pub count: u32,
+}
+
+impl ApiArgs {
+    fn token(&self) -> anyhow::Result<Zeroizing<String>> {
+        if let Ok(token) = std::env::var(TOKEN_ENV) {
+            return Ok(Zeroizing::new(token.trim().to_string()));
+        }
+        let text = std::fs::read_to_string(&self.token_file).with_context(|| {
+            format!(
+                "cannot read the API token from {} (set --token-file or {TOKEN_ENV})",
+                self.token_file.display()
+            )
+        })?;
+        Ok(Zeroizing::new(text.trim().to_string()))
+    }
+
+    /// A path for one named thing. The name is checked here as the server checks it,
+    /// so that nothing in it can turn the path into a different one.
+    fn named(kind: &str, name: &str) -> anyhow::Result<String> {
+        crate::config::check_name(name)?;
+        Ok(format!("{kind}/{name}"))
+    }
+
+    /// A path for one user. An id is whatever the provider made it, so every byte
+    /// that could mean something in a path is escaped.
+    fn user(id: &str) -> String {
+        use std::fmt::Write as _;
+        let mut path = String::from("users/");
+        for byte in id.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                path.push(char::from(byte));
+            } else {
+                let _ = write!(path, "%{byte:02X}");
+            }
+        }
+        path
+    }
+
+    /// Sends one request and returns the answer, or the API's own error message.
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> anyhow::Result<Value> {
+        let token = self.token()?;
+        // Never through a proxy: the environment may well name skeep itself as one.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            // The token, and a secret's value, go to the address given and nowhere
+            // that address points.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        let url = format!("{}/api/v1/{path}", self.api.trim_end_matches('/'));
+        let mut request = client.request(method, &url).bearer_auth(token.as_str());
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&body)?);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| anyhow!("cannot reach the API at {}: {}", self.api, e.without_url()))?;
+        let status = response.status();
+        let answer: Option<Value> = serde_json::from_slice(&response.bytes().await?).ok();
+        if status.is_success() {
+            // Anything can answer 200 on a port. Only skeep's API answers in JSON.
+            answer.ok_or_else(|| anyhow!("{} did not answer as the skeep API does", self.api))
+        } else {
+            let answer = answer.unwrap_or(Value::Null);
+            bail!(
+                "{}",
+                answer["error"]
+                    .as_str()
+                    .map_or_else(|| format!("the API answered {status}"), str::to_string)
+            )
+        }
+    }
+}
+
+/// Writes `answer` as JSON when asked to, otherwise as `plain` renders it.
+fn show(
+    ctx: &Context,
+    api: &ApiArgs,
+    answer: &Value,
+    plain: impl FnOnce(&mut dyn Write, &Value) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let mut out = ctx.stdout.clone();
+    if api.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(answer)?)?;
+    } else {
+        plain(&mut out, answer)?;
+    }
+    Ok(())
+}
+
+/// Writes rows as aligned columns.
+fn table(out: &mut dyn Write, head: &[&str], rows: &[Vec<String>]) -> std::io::Result<()> {
+    if rows.is_empty() {
+        return writeln!(out, "(none)");
+    }
+    let mut widths: Vec<usize> = head.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let line = |out: &mut dyn Write, cells: &mut dyn Iterator<Item = &str>| {
+        let text: Vec<String> = cells
+            .zip(&widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        writeln!(out, "{}", text.join("  ").trim_end())
+    };
+    line(out, &mut head.iter().copied())?;
+    for row in rows {
+        line(out, &mut row.iter().map(String::as_str))?;
+    }
+    Ok(())
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        // Some of this text began with an agent. Nothing in it may drive the terminal.
+        Value::String(s) => s
+            .chars()
+            .flat_map(|c| {
+                let escaped = c.is_control().then(|| c.escape_default());
+                escaped
+                    .into_iter()
+                    .flatten()
+                    .chain((!c.is_control()).then_some(c))
+            })
+            .collect(),
+        Value::Null => String::new(),
+        Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(","),
+        other => other.to_string(),
+    }
+}
+
+fn rows(answer: &Value, row: impl Fn(&Value) -> Vec<String>) -> Vec<Vec<String>> {
+    answer
+        .as_array()
+        .map_or_else(Vec::new, |items| items.iter().map(row).collect())
+}
+
+/// Prints a new agent's token and how to use it. This is where a token is meant to be shown.
+fn credentials(out: &mut dyn Write, c: &Value) -> std::io::Result<()> {
+    let (name, token, proxy) = (text(&c["name"]), text(&c["token"]), text(&c["proxy"]));
+    let with_login = proxy.replacen("http://", &format!("http://{name}:{token}@"), 1);
+    writeln!(out, "agent:  {name}")?;
+    writeln!(out, "token:  {token}   (shown once, stored nowhere)")?;
+    writeln!(out, "proxy:  {proxy}")?;
+    writeln!(out, "\ntry it:")?;
+    writeln!(
+        out,
+        "  curl --proxy '{with_login}' --cacert ca.pem https://example.com/"
+    )
+}
+
+/// An owner as shown: a user's id, or `system`.
+fn owner(value: &Value) -> String {
+    if value.is_null() {
+        "system".into()
+    } else {
+        text(value)
+    }
+}
+
+/// The body that gives something to `owner`, where `system` is no user.
+fn owned_by(owner: &str) -> Value {
+    if owner == "system" {
+        json!({ "owner": null })
+    } else {
+        json!({ "owner": owner })
+    }
+}
+
+/// Who a secret is shared with, in words.
+fn shared_with(secret: &Value) -> String {
+    let list = |key: &str, what: &str| {
+        secret[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{what}{}", text(v)))
+            .collect::<Vec<_>>()
+    };
+    let mut with = Vec::new();
+    if secret["shared"] == json!(true) {
+        with.push("everyone".to_string());
+    }
+    with.extend(list("users", ""));
+    with.extend(list("groups", "group "));
+    with.join(", ")
+}
+
+/// Whom a rule is for, in words.
+fn rule_scope(rule: &Value) -> String {
+    let list = |key: &str, what: &str| {
+        rule[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{what}{}", text(v)))
+            .collect::<Vec<_>>()
+    };
+    let mut scope = list("agents", "");
+    scope.extend(list("users", "agents of "));
+    scope.extend(list("groups", "agents of group "));
+    if scope.is_empty() {
+        "every agent".into()
+    } else {
+        scope.join(", ")
+    }
+}
+
+fn describe_binding(b: &Value) -> String {
+    let methods = text(&b["methods"]);
+    format!(
+        "{}{}:{}{} -> {}: {}",
+        if methods.is_empty() {
+            String::new()
+        } else {
+            format!("{methods} ")
+        },
+        text(&b["host"]),
+        text(&b["port"]),
+        text(&b["path"]),
+        text(&b["header"]),
+        text(&b["format"]),
+    )
+}
+
+impl StatusArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        let answer = self.api.call(reqwest::Method::GET, "status", None).await?;
+        show(ctx, &self.api, &answer, |out, s| {
+            writeln!(out, "version:  {}", text(&s["version"]))?;
+            writeln!(out, "proxy:    {}", text(&s["proxy"]))?;
+            writeln!(
+                out,
+                "ca:       {}{}",
+                self.api.api.trim_end_matches('/'),
+                text(&s["ca"])
+            )?;
+            writeln!(
+                out,
+                "holds:    {} agents, {} secrets, {} rules",
+                s["agents"], s["secrets"], s["rules"]
+            )
+        })
+    }
+}
+
+impl AgentArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let api = &self.api;
+        match &self.command {
+            AgentCommand::List => {
+                let answer = api.call(Method::GET, "agents", None).await?;
+                show(ctx, api, &answer, |out, a| {
+                    let rows = rows(a, |a| {
+                        vec![
+                            text(&a["name"]),
+                            owner(&a["owner"]),
+                            text(&a["access"]),
+                            text(&a["secrets"]),
+                        ]
+                    });
+                    table(out, &["AGENT", "OWNER", "ALL-ACCESS", "SECRETS"], &rows)
+                })
+            }
+            AgentCommand::Add {
+                name,
+                all_access,
+                secrets,
+            } => {
+                let mut body = json!({ "name": name, "secrets": secrets });
+                if *all_access {
+                    body["access"] = json!("yes");
+                }
+                let answer = api.call(Method::POST, "agents", Some(body)).await?;
+                show(ctx, api, &answer, credentials)
+            }
+            AgentCommand::Set {
+                name,
+                all_access,
+                secrets,
+                no_secrets,
+            } => {
+                let mut body = serde_json::Map::new();
+                if let Some(all_access) = all_access {
+                    let value = match all_access.as_str() {
+                        "true" => "yes",
+                        "false" => "no",
+                        other => other,
+                    };
+                    body.insert("access".into(), json!(value));
+                }
+                if *no_secrets || !secrets.is_empty() {
+                    body.insert("secrets".into(), json!(secrets));
+                }
+                if body.is_empty() {
+                    bail!("nothing to change: give --all-access, --secret or --no-secrets");
+                }
+                let path = ApiArgs::named("agents", name)?;
+                let answer = api.call(Method::PUT, &path, Some(body.into())).await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "updated {name}"))
+            }
+            AgentCommand::Token { name } => {
+                let path = format!("{}/token", ApiArgs::named("agents", name)?);
+                let answer = api.call(Method::POST, &path, None).await?;
+                show(ctx, api, &answer, credentials)
+            }
+            AgentCommand::Owner { name, owner } => {
+                let path = format!("{}/owner", ApiArgs::named("agents", name)?);
+                let answer = api.call(Method::PUT, &path, Some(owned_by(owner))).await?;
+                show(ctx, api, &answer, |out, _| {
+                    writeln!(out, "{name} now belongs to {owner}")
+                })
+            }
+            AgentCommand::Rm { name } => {
+                let answer = api
+                    .call(Method::DELETE, &ApiArgs::named("agents", name)?, None)
+                    .await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "deleted {name}"))
+            }
+        }
+    }
+}
+
+/// Reads a secret value from where the flags say, without its final line break.
+fn read_value(file: Option<&PathBuf>, env: Option<&String>) -> anyhow::Result<Zeroizing<String>> {
+    let raw = if let Some(path) = file {
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?
+    } else if let Some(var) = env {
+        std::env::var(var).map_err(|_| anyhow!("environment variable {var:?} is not set"))?
+    } else {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            bail!(
+                "the value is read from standard input, which is a terminal; pipe it in, or \
+                 use --value-file or --value-env (or --keep-value to change only the binding)"
+            );
+        }
+        std::io::read_to_string(stdin).context("cannot read the value from standard input")?
+    };
+    let raw = Zeroizing::new(raw);
+    let value = raw.trim_end_matches(['\n', '\r']);
+    if value.is_empty() {
+        bail!("the value is empty");
+    }
+    Ok(Zeroizing::new(value.to_string()))
+}
+
+impl SecretArgs {
+    /// Changes who a system secret is shared with.
+    async fn share(
+        &self,
+        ctx: &Context,
+        name: &str,
+        body: serde_json::Map<String, Value>,
+    ) -> anyhow::Result<()> {
+        if body.is_empty() {
+            bail!("nothing to change: give --everyone, --user, --group, --no-users or --no-groups");
+        }
+        let path = format!("{}/sharing", ApiArgs::named("secrets", name)?);
+        let answer = self
+            .api
+            .call(reqwest::Method::PUT, &path, Some(body.into()))
+            .await?;
+        show(ctx, &self.api, &answer, |out, _| {
+            writeln!(out, "updated {name}")
+        })
+    }
+
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let api = &self.api;
+        match &self.command {
+            SecretCommand::List => {
+                let answer = api.call(Method::GET, "secrets", None).await?;
+                show(ctx, api, &answer, |out, s| {
+                    let rows = rows(s, |s| {
+                        let bindings: Vec<String> = s["bindings"]
+                            .as_array()
+                            .map_or_else(Vec::new, |b| b.iter().map(describe_binding).collect());
+                        vec![
+                            text(&s["name"]),
+                            owner(&s["owner"]),
+                            shared_with(s),
+                            bindings.join("; "),
+                            text(&s["agents"]),
+                        ]
+                    });
+                    let head = [
+                        "SECRET",
+                        "OWNER",
+                        "SHARED WITH",
+                        "INJECTED INTO",
+                        "GRANTED TO",
+                    ];
+                    table(out, &head, &rows)
+                })
+            }
+            SecretCommand::Set {
+                name,
+                host,
+                port,
+                path,
+                methods,
+                header,
+                format,
+                value_file,
+                value_env,
+                keep_value,
+            } => {
+                let mut body = serde_json::Map::new();
+                if let (Some(host), Some(header)) = (host, header) {
+                    let mut binding = json!({
+                        "host": host, "port": port, "header": header, "format": format,
+                    });
+                    if let Some(path) = path {
+                        binding["path"] = json!(path);
+                    }
+                    if !methods.is_empty() {
+                        binding["methods"] = json!(methods);
+                    }
+                    body.insert("bindings".into(), json!([binding]));
+                }
+                if !keep_value {
+                    let value = read_value(value_file.as_ref(), value_env.as_ref())?;
+                    body.insert("value".into(), json!(value.as_str()));
+                }
+                if body.is_empty() {
+                    bail!("nothing to change: give a value, or --host and --header");
+                }
+                let url = ApiArgs::named("secrets", name)?;
+                let answer = api.call(Method::PUT, &url, Some(body.into())).await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "saved {name}"))
+            }
+            SecretCommand::Share {
+                name,
+                everyone,
+                users,
+                no_users,
+                groups,
+                no_groups,
+            } => {
+                let mut body = serde_json::Map::new();
+                if let Some(everyone) = everyone {
+                    body.insert("shared".into(), json!(everyone == "yes"));
+                }
+                if *no_users || !users.is_empty() {
+                    body.insert("users".into(), json!(users));
+                }
+                if *no_groups || !groups.is_empty() {
+                    body.insert("groups".into(), json!(groups));
+                }
+                self.share(ctx, name, body).await
+            }
+            SecretCommand::Owner { name, owner } => {
+                let path = format!("{}/owner", ApiArgs::named("secrets", name)?);
+                let answer = api.call(Method::PUT, &path, Some(owned_by(owner))).await?;
+                show(ctx, api, &answer, |out, _| {
+                    writeln!(out, "{name} now belongs to {owner}")
+                })
+            }
+            SecretCommand::Rm { name } => {
+                let answer = api
+                    .call(Method::DELETE, &ApiArgs::named("secrets", name)?, None)
+                    .await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "deleted {name}"))
+            }
+        }
+    }
+}
+
+impl RuleArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let api = &self.api;
+        match &self.command {
+            RuleCommand::List => {
+                let answer = api.call(Method::GET, "rules", None).await?;
+                show(ctx, api, &answer, |out, r| {
+                    let rows = rows(r, |r| {
+                        let or = |v: &Value, all: &str| {
+                            if v.is_null() {
+                                all.to_string()
+                            } else {
+                                text(v)
+                            }
+                        };
+                        vec![
+                            text(&r["id"]),
+                            text(&r["action"]),
+                            format!("{}{}", text(&r["host"]), text(&r["cidr"])),
+                            or(&r["ports"], "any"),
+                            rule_scope(r),
+                        ]
+                    });
+                    table(out, &["ID", "ACTION", "TARGET", "PORTS", "FOR"], &rows)
+                })
+            }
+            RuleCommand::Add {
+                action,
+                target,
+                ports,
+                agents,
+                users,
+                groups,
+            } => {
+                // An address or a range is a cidr rule; anything else is a host name.
+                let is_range = target.contains('/') || target.parse::<std::net::IpAddr>().is_ok();
+                let mut rule = json!({ "action": action });
+                rule[if is_range { "cidr" } else { "host" }] = json!(target);
+                if !ports.is_empty() {
+                    rule["ports"] = json!(ports);
+                }
+                if !agents.is_empty() {
+                    rule["agents"] = json!(agents);
+                }
+                if !users.is_empty() {
+                    rule["users"] = json!(users);
+                }
+                if !groups.is_empty() {
+                    rule["groups"] = json!(groups);
+                }
+                let answer = api.call(Method::POST, "rules", Some(rule)).await?;
+                show(ctx, api, &answer, |out, r| {
+                    writeln!(out, "added rule {}", r["id"])
+                })
+            }
+            RuleCommand::Default { action } => {
+                let answer = match action {
+                    Some(action) => {
+                        let body = json!({ "default_access": action == "allow" });
+                        api.call(Method::PUT, "settings", Some(body)).await?
+                    }
+                    None => api.call(Method::GET, "settings", None).await?,
+                };
+                show(ctx, api, &answer, |out, s| {
+                    let what = if s["default_access"] == json!(true) {
+                        "allow: any public address"
+                    } else {
+                        "deny: approved endpoints only"
+                    };
+                    writeln!(out, "default access: {what}")
+                })
+            }
+            RuleCommand::Rm { id } => {
+                let answer = api
+                    .call(Method::DELETE, &format!("rules/{id}"), None)
+                    .await?;
+                show(ctx, api, &answer, |out, _| {
+                    writeln!(out, "deleted rule {id}")
+                })
+            }
+        }
+    }
+}
+
+impl UserArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let api = &self.api;
+        let (method, path, body, done) = match &self.command {
+            UserCommand::List => {
+                let answer = api.call(Method::GET, "users", None).await?;
+                return show(ctx, api, &answer, |out, u| {
+                    let yes = |v: &Value| if *v == json!(true) { "yes" } else { "no" }.to_string();
+                    let rows = rows(u, |u| {
+                        vec![
+                            text(&u["id"]),
+                            text(&u["label"]),
+                            yes(&u["admitted"]),
+                            yes(&u["rules"]),
+                            text(&u["groups"]),
+                            text(&u["agents"]),
+                            text(&u["secrets"]),
+                        ]
+                    });
+                    let head = [
+                        "ID", "NAME", "ADMITTED", "NETWORK", "GROUPS", "AGENTS", "SECRETS",
+                    ];
+                    table(out, &head, &rows)
+                });
+            }
+            UserCommand::Admit { id } => {
+                let body = json!({ "admitted": true });
+                (
+                    Method::PUT,
+                    ApiArgs::user(id),
+                    Some(body),
+                    format!("admitted {id}"),
+                )
+            }
+            UserCommand::ShutOut { id } => {
+                let body = json!({ "admitted": false });
+                (
+                    Method::PUT,
+                    ApiArgs::user(id),
+                    Some(body),
+                    format!("shut out {id}"),
+                )
+            }
+            UserCommand::Network { id, allowed } => {
+                let body = json!({ "rules": allowed == "yes" });
+                let done = format!("{id} may define network access: {allowed}");
+                (Method::PUT, ApiArgs::user(id), Some(body), done)
+            }
+            UserCommand::ClearGroups { id } => {
+                let path = format!("{}/groups", ApiArgs::user(id));
+                (
+                    Method::DELETE,
+                    path,
+                    None,
+                    format!("cleared the groups of {id}"),
+                )
+            }
+            UserCommand::Rm { id } => (
+                Method::DELETE,
+                ApiArgs::user(id),
+                None,
+                format!("deleted {id}"),
+            ),
+        };
+        let answer = api.call(method, &path, body).await?;
+        show(ctx, api, &answer, |out, _| writeln!(out, "{done}"))
+    }
+}
+
+impl LogArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        let path = format!("activity?limit={}", self.count);
+        let answer = self.api.call(reqwest::Method::GET, &path, None).await?;
+        show(ctx, &self.api, &answer, |out, events| {
+            let rows = rows(events, |e| {
+                vec![
+                    text(&e["time"]),
+                    text(&e["agent"]),
+                    format!("{}:{}", text(&e["host"]), text(&e["port"])),
+                    text(&e["decision"]),
+                    text(&e["detail"]),
+                ]
+            });
+            table(
+                out,
+                &["TIME", "AGENT", "DESTINATION", "DECISION", "DETAIL"],
+                &rows,
+            )
+        })
+    }
+}
+
+impl UiArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        // Ask first, so that a link is only printed for a token that works.
+        self.api.call(reqwest::Method::GET, "status", None).await?;
+        let token = self.api.token()?;
+        anyhow::ensure!(
+            token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "the API token has characters that cannot go in a link"
+        );
+        // After the '#', so the browser keeps it and never sends it to a server. The
+        // page takes it from there and removes it from the address.
+        let link = Zeroizing::new(format!(
+            "{}/#token={}",
+            self.api.api.trim_end_matches('/'),
+            token.as_str()
+        ));
+        let mut out = ctx.stdout.clone();
+        writeln!(out, "{}", link.as_str())?;
+        Ok(())
+    }
+}
+
+impl AuditArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        // The API gives at most 1000 changes at a time; ask again, for the ones
+        // before the last seen, until there are as many as were asked for.
+        let mut all: Vec<Value> = Vec::new();
+        let wanted = self.count as usize;
+        while all.len() < wanted {
+            let page = (wanted - all.len()).min(1000);
+            let before = all
+                .last()
+                .and_then(|c| c["id"].as_i64())
+                .map_or(String::new(), |id| format!("&before={id}"));
+            let path = format!("audit?limit={page}{before}");
+            let answer = self.api.call(reqwest::Method::GET, &path, None).await?;
+            let Value::Array(changes) = answer else {
+                bail!("{} did not answer as the skeep API does", self.api.api);
+            };
+            let last = changes.len() < page;
+            all.extend(changes);
+            if last {
+                break;
+            }
+        }
+        let answer = Value::Array(all);
+        show(ctx, &self.api, &answer, |out, changes| {
+            let rows = rows(changes, |c| {
+                vec![
+                    text(&c["time"]),
+                    text(&c["actor"]),
+                    text(&c["action"]),
+                    text(&c["target"]),
+                    text(&c["detail"]),
+                ]
+            });
+            table(out, &["TIME", "WHO", "ACTION", "TARGET", "DETAIL"], &rows)
+        })
+    }
+}
+
+macro_rules! runs {
+    ($($args:ty => $name:literal),* $(,)?) => {$(
+        impl Run for $args {
+            fn name(&self) -> &'static str {
+                $name
+            }
+
+            fn run<'a>(&'a self, ctx: &'a Context) -> RunFuture<'a> {
+                Box::pin(self.go(ctx))
+            }
+        }
+    )*};
+}
+
+runs! {
+    StatusArgs => "status",
+    UiArgs => "ui",
+    AgentArgs => "agent",
+    SecretArgs => "secret",
+    RuleArgs => "rule",
+    UserArgs => "user",
+    LogArgs => "log",
+    AuditArgs => "audit",
+}

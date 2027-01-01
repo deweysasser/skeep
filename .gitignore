@@ -1,0 +1,22 @@
+/target
+/dist
+CHANGELOG.md
+.idea
+.vscode
+.env*
+/local
+
+# What running skeep here makes: the store, its keys, the CA and a configuration.
+/data
+/skeep.toml
+/ca.pem
+/ca-key.pem
+master.key
+admin-token
+*.db
+*.db-wal
+*.db-shm
+.playwright-mcp
+
+# Obsidian settings for the wiki
+/wiki/.obsidian

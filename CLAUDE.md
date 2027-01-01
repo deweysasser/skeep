@@ -4,9 +4,115 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Pre-implementation. The repository holds only the design, in `wiki/Design.md` (`wiki/` is an Obsidian vault). There is
-no code, build, or test setup yet, and no language or stack has been chosen. When those exist, add the build, lint and
-test commands here.
+Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, configured from one TOML file. A first cut
+of steps 2 and 3 is built: with `[store]` in the configuration, agents, secrets and rules live in SQLite and are
+managed through an HTTP API, CLI commands and a web UI. People sign in to the UI with OIDC (`[oidc]`) and are users:
+each owns what they make, an administrator sees everything, and what predates users or is made with the API token
+belongs to the system. Programs use the one API token, which is an administrator. `README.md` lists what works and what does not.
+
+Rust, started from the `deweysasser/rust-program` template (git remote `template`). Keep the template's behaviour (CLI
+and logging flags, metrics, Makefile targets, CI, image, release process); adding to it is fine, changing or removing
+any of it needs Dewey's OK first. Decided departures: the licence is AGPL-3.0, not the template's MIT; the template's
+`hello` command is replaced by `serve` (the default), `check` and `token`. The store will be SQLite.
+
+Treat the entire project as a security surface, and every agent as hostile. `wiki/Spec.md` §11 lists the rules the
+code must follow (fail closed, secret values in a type that cannot be logged, limits everywhere, and so on); they apply
+from the first line, not as later hardening.
+
+## Commands
+
+```bash
+make              # release build
+make test         # cargo test
+make vet          # cargo fmt --check + clippy --all-targets -D warnings (pedantic is on)
+make deny         # cargo-deny (install with `make tools`)
+cargo test --test proxy                  # end-to-end proxy tests only
+cargo test -- injects_the_secret         # one test by name
+cargo run -- check --config skeep.toml    # validate a configuration
+```
+
+`cargo` is in `~/.cargo/bin`, which is not always on `PATH` in this environment.
+
+## Code layout
+
+Template modules (`main.rs`, `lib.rs`, `cli.rs`, `logging.rs`, `stats/`, `io.rs`, `signals.rs`) are as the template's
+own notes describe: `App::new` parses and builds the logger, `App::run` runs a `commands::Run`, logs go to stderr and
+program output to stdout, nothing but `main.rs` touches global state.
+
+The proxy is layered so that every decision is a pure function that can be tested without a socket:
+
+- **`secret.rs`**: `Secret` (no `Display`, `Debug` prints `[redacted]`, wiped on drop, bytes only through `expose()`),
+  `TokenHash` (SHA-256, constant-time compare). Anything that is a credential uses these types; that is what keeps
+  values out of logs.
+- **`net.rs`**: `Host`, `HostPattern`, `Cidr`, and `is_public`, the allowlist that decides what "all access" may
+  reach. Raw strings from agents or configuration are parsed into these at the edge and go no further.
+- **`policy.rs`**: `Policy`, an immutable snapshot. `Policy::decide(agent, host, addr, port)` gives deny, passthrough or
+  intercept; `Agent::injections(host, port, method, path)` gives the secrets for one request. `Policy::new` refuses two
+  bindings that could write the same header on the same request.
+- **`config.rs`**: TOML to `Policy`. Errors name the field and never quote a value. `build_policy` is the one set of
+  checks, used for the file and for the store.
+- **`store.rs`**: SQLite. Every change is one transaction that ends by building the whole policy; an invalid result
+  rolls back. Secret values are sealed (AES-256-GCM, key derived from `master.key`, the secret's name as associated
+  data) and leave the store only inside a `Policy`.
+  Every read and change takes a `Who` and is judged there and nowhere else: a user sees and changes their own, a
+  system secret is held by those it is shared with (`held_by`), and `prune_grants` runs in every change so that no
+  agent of a user keeps a secret its owner stopped holding, unless an administrator granted it.
+- **`manage.rs`**: the management API (`/api/v1/`) and the static UI in `src/ui/`. A caller is an API token
+  (`Authorization: Bearer`) or an OIDC session (cookie, plus `X-CSRF-Token` on anything but `GET`); sessions live in
+  memory. `/auth/login`, `/auth/callback`, `/auth/logout` are here. After a change commits it calls
+  `Shared::set_policy` while still holding the store lock.
+- **`oidc.rs`**: authorization code flow with PKCE. `verify` is the pure check of an ID token (signature against the
+  provider's keys, RS256 or ES256 only, then issuer, audience, expiry, nonce); `testing::Signer` makes tokens for tests.
+- **`commands/admin.rs`**: `status`, `agent`, `secret`, `rule`, `user`, `log`, `audit`. They are API clients and
+  nothing more.
+- **`ca.rs`**: loads or creates the CA, mints leaf certificates, caches a `rustls::ServerConfig` per host and protocol.
+- **`proxy.rs`**: the listener. `request` authenticates, then `connect` (or `plain_http`) calls `open`, which resolves
+  once, judges each address and connects to the first allowed one. Passthrough is `copy_bidirectional`. `intercept`
+  reads the client's TLS hello, opens verified TLS upstream offering the same protocols, finishes the client handshake
+  with the protocol the upstream chose, and runs `forward` per request: check the request names the tunnel's host,
+  strip hop-by-hop headers, inject, send on the tunnel's own upstream connection, redact reflected secrets from
+  response headers.
+
+Things that are easy to get wrong here:
+
+- The upstream connection of an intercepted tunnel belongs to that tunnel. Do not add a shared connection pool.
+- `forward` must refuse (`421`) before looking up injections when `Host`/`:authority` differs from the `CONNECT` target.
+- Nothing may be forwarded when a step fails. There is no "send it without the secret" path.
+- Before authentication the proxy parses headers and nothing else: no DNS, no target parsing.
+- No name is looked up before `Policy::could_allow` says something could approve it. It must never say no where
+  `decide` could say yes.
+- A destination is judged in one place, `destination` in `proxy.rs`, for a new connection and for an open one.
+- The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first. A relay
+  of raw bytes (passthrough, or an upgrade) has no request to judge, so it runs in a `select!` with `revoked`.
+- The UI has no private endpoints and puts server data on the page as text only (`textContent`, never markup). The
+  page's CSP allows no inline script.
+- A secret value never goes into an API answer, the audit log or the activity list. A CLI never takes one as an
+  argument.
+- A user's secret (`SecretDef.any_address == false`) approves only public addresses; an allow rule is what opens a
+  private one. Do not let a binding alone reach a private address.
+- A grant is the agent's owner's unless an administrator marks it as one that stays (`name!`, `by_admin`). Only
+  those survive the owner no longer holding the secret; `prune_grants` removes the rest in every change.
+- Whoever owns a secret decides where it is sent. `put_secret` therefore refuses an owner's change once the
+  secret is on someone else's agent, and refuses a value from anyone but the owner for a user's secret.
+- What the policy says of a rule (`denied by rule N`, `rule N`) is the store's id (`Policy::numbered`), the one
+  `rule rm` takes; in file mode it is the position.
+- A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
+  widened to every agent.
+- A `Cidr` matches an address as the destination it stands for (`contains`). Only a deny rule also matches the
+  address as written (`covers`).
+- Sign-ins in progress live in a sealed cookie, sessions in memory with a cap per person. Neither may become a table
+  a stranger can fill.
+
+## Testing
+
+- Unit tests sit beside the code. `net.rs` and `policy.rs` hold the address and decision tables; add a row there when
+  a rule changes.
+- `tests/proxy.rs` runs the whole program in-process (`Skeep::start`), a real TLS upstream (`Upstream::start`) and
+  reqwest as the agent. It uses a canary secret and asserts that neither it nor the agent token appears in the logs.
+  New behaviour in `proxy.rs` needs a test here. `the_api_manages_agents_and_secrets_while_the_proxy_runs` covers
+  managed mode end to end.
+- `local/` (ignored by git) holds a managed-mode instance for trying things by hand: `cd local && ../target/release/skeep`.
+- `tests/app.rs`, `binary.rs`, `stats.rs`, `logging.rs` are the template's, adapted to the `check` and `token` commands.
 
 `wiki/Design.md` is the source of truth for intent. Read it before proposing architecture, and update it when a design
 decision changes. `wiki/Spec.md` is a draft elaboration of it: much of it is proposal, not decision, and it lists its
@@ -14,7 +120,7 @@ open decisions at the end. Where the two disagree, Design wins.
 
 ## What this is
 
-SIMP (working name: Secret Injecting Management Proxy) is an egress proxy for AI agents that injects credentials into
+skeep (short for "secrets keeper"; first called SIMP) is an egress proxy for AI agents that injects credentials into
 outbound requests so that an agent can *use* a secret without ever *knowing* it. It is inspired by
 [OneCLI](https://onecli.sh/) but targets a homelab or small team (several users, several agents) and is meant to be
 genuinely free software.
@@ -45,6 +151,7 @@ These shape most implementation choices:
 - **User authentication is delegated to OIDC.** Do not build local user authn.
 - **OIDC is also a secret source.** A user can log in to a provider such as Google or GitHub and grant an agent the use
   of the resulting credentials.
-- **External secret stores**: 1Password and VaultWarden integration, at both system (admin) and user level.
+- **External secret stores**: 1Password integration, at both system (admin) and user level.
+  VaultWarden is wanted later, not now.
 - **Threat model**: secrets stored in the proxy must stay out of logs and away from agents. Hiding them from an admin
   is explicitly a non-goal.

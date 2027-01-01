@@ -1,0 +1,57 @@
+on:
+  push:
+    branches:
+      - "**"
+
+name: Build
+
+# Least privilege by default: the token is read-only unless a job asks for more.
+permissions:
+  contents: read
+
+env:
+  REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yaml
+
+  docker-build:
+    runs-on: ubuntu-latest
+    name: Build the docker image
+    needs: checks # nothing is published unless lint, the audit and every platform's tests pass
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Branch images are tagged branch-<name>, so a branch called latest, stable or
+      # v1.2.3 cannot overwrite a release image. Only Docker tag characters are kept,
+      # and a name too long for a tag (128) is cut and given a hash of the full name.
+      - name: Sanitize tag
+        run: |
+          tag="branch-$(printf %s "$TAG" | tr -c 'A-Za-z0-9_.-' '-')"
+          if (( ${#tag} > 128 )); then
+            tag="${tag:0:110}-$(printf %s "$TAG" | sha256sum | cut -c1-12)"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Image
+        run: IMAGE="ghcr.io/${REPO}:${TAG}" make image
+
+      - name: Push
+        run: docker push "ghcr.io/${REPO}:${TAG}"

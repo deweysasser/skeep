@@ -1,0 +1,60 @@
+# Example configuration for skeep. Check a file with: skeep check --config skeep.toml
+#
+# Relative paths are relative to this file's directory.
+
+# Whether an agent that does not set all_access may reach any public address.
+# default_access = false
+
+[proxy]
+listen = "127.0.0.1:3128"
+# max_connections = 1024
+
+# The certificate authority agents must trust. Created on first start if neither
+# file exists. Give ca.pem to agents; keep ca-key.pem private.
+[ca]
+cert = "ca.pem"
+key = "ca-key.pem"
+
+# Extra authorities trusted for upstream servers, on top of the system's.
+# [upstream]
+# extra_ca = ["lan-ca.pem"]
+
+# A secret: where its value comes from (exactly one of env, file, value) and where
+# it is injected. An agent granted the secret may connect to the hosts it is bound
+# to, and those connections are intercepted.
+[[secret]]
+name = "anthropic"
+env = "ANTHROPIC_API_KEY"
+[[secret.binding]]
+host = "api.anthropic.com"
+header = "x-api-key"
+
+[[secret]]
+name = "github"
+file = "secrets/github-token"
+[[secret.binding]]
+host = "api.github.com"
+# port = 443
+# path = "/repos"                # this path and below; default is every path
+# methods = ["GET", "POST"]      # default is every method
+header = "Authorization"
+format = "Bearer {secret}"       # default is "{secret}"
+
+# An agent. Make a token and its hash with: skeep token
+[[agent]]
+name = "claude"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+all_access = true                # any public address, passed through untouched; left out, it follows default_access
+secrets = ["anthropic", "github"]
+
+# Network rules. A deny rule beats everything; an allow rule opens an endpoint
+# without interception, including private addresses, which all_access never reaches.
+[[rule]]
+action = "allow"
+host = "*.lan"                   # or: cidr = "10.0.0.0/8"
+ports = [22, 443]                # default is every port
+agents = ["claude"]              # default is every agent
+
+[[rule]]
+action = "deny"
+host = "*.example.net"

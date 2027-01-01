@@ -1,6 +1,6 @@
-# Working name: SIMP
+# Name: skeep
 
-Secret Injecting Management Proxy.  Because it amuses me.
+Short for "secrets keeper".  First called SIMP (Secret Injecting Management Proxy), because it amused me.
 
 # Design
 
@@ -24,8 +24,8 @@ Design decisions:
 
 
 Useful features:
-- 1Password and VaultWarden integration -- you can make secrets available via existing secrets management systems
-- OIDC client -- one of the first class features is the SIMP.  A user can log in to e.g. Google or GitHub with OIDC and grant use of those secrets to an agent
+- 1Password and other future vault integration -- you can make secrets available via existing secrets management systems
+- OIDC client -- one of the first class features is the skeep.  A user can log in to e.g. Google or GitHub with OIDC and grant use of those secrets to an agent
 
 
 This implies that a user has at least limited rights to manage an agent.
@@ -49,8 +49,19 @@ An agent may:
 - access arbitrary network resources via the proxy
 - it will ONLY be connected to approved network endpoints
 - any endpoint for which it has a secret is considered approved
-- additional network endpoints can also be improved, in which case the SIMP does *not* inject itself into the stream (e.g. Windows Update, which uses a pinned certificate)
+- additional network endpoints can also be improved, in which case the skeep does *not* inject itself into the stream (e.g. Windows Update, which uses a pinned certificate)
 - be granted "all access" as a default.  "all access" means access to all non-private addresses
 - private addresses (RFC 1918) are restricted unless specifically allowed
 
 We should have shortcuts for e.g. the attached tailnet, if one exists.
+
+Decided while building the user model:
+
+- What predates users, or is made with the API token, belongs to the *system*.  An admin is a user who sees everything; to act for the system they change a thing's owner to "system".
+- Only a system secret can be shared: with every user, with named users, or with groups from the OIDC provider.  Whoever it is shared with may grant it to their own agents.
+- An admin may grant any secret to any agent.  Such a grant is marked as one that *stays*; any other grant ends when the agent's owner stops holding the secret.
+- A user's own secret approves its endpoint only at a public address.  This closes "any user can define a secret for an internal site and so reach it".  To open an internal site, an admin writes an allow rule for the users or groups who may reach it (e.g. "residents may reach ha.example.org"); each of them can then use their own secret there, and nobody else can.
+- A user writes network rules for their own agents only when an admin has allowed that user to.
+- Groups are as of a person's last sign-in.  A sign-in that says nothing of groups is refused wherever groups decide anything.
+
+There MUST be a fully capable API to manage all pieces.  We will want the ability to dynamically create agents, and also dynamically assign them a set of secrets (e.g. the Anthropic key).  While users *may* create agents, I imagine that almost all will be created by automation.
