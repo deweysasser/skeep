@@ -5,6 +5,20 @@ with no store, see [File mode](#file-mode) at the end.
 
 ## 1. Build
 
+From a release, when there is one: a zip for each platform on the repository's Releases page, and the image
+`ghcr.io/deweysasser/skeep` at the version, `latest` and `stable`.
+
+From `main`, to try what is not released yet:
+
+```bash
+docker pull ghcr.io/deweysasser/skeep:branch-main
+gh run download --repo deweysasser/skeep --name skeep-linux-amd64    # the latest build of main; then chmod +x skeep
+```
+
+The binaries of `main` are kept for 30 days and are for `linux`, `darwin` and `windows`, each `amd64` and `arm64`.
+
+From source:
+
 ```bash
 make                       # target/release/skeep
 make image                 # or a container image
