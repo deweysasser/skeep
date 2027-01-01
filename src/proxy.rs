@@ -81,6 +81,8 @@ const ACTIVITY_LIMIT: usize = 500;
 pub struct Shared {
     policy: std::sync::RwLock<Arc<Policy>>,
     activity: std::sync::Mutex<std::collections::VecDeque<Event>>,
+    /// Counts policy changes. Open relays watch it so that they can be judged again.
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// One thing the proxy did, for display. It never holds a secret or a query string.
@@ -112,6 +114,13 @@ impl Shared {
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
+        // After the policy is in place, so that whoever wakes sees the new one.
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// How many times the policy has changed.
+    fn version(&self) -> u64 {
+        *self.changed.borrow()
     }
 
     /// The most recent events, newest first.
@@ -207,6 +216,7 @@ impl Proxy {
             shared: Arc::new(Shared {
                 policy: std::sync::RwLock::new(Arc::new(policy)),
                 activity: std::sync::Mutex::default(),
+                changed: tokio::sync::watch::Sender::default(),
             }),
             manage: None,
             ca: Arc::new(ca),
@@ -487,7 +497,7 @@ impl Proxy {
                 host,
                 port,
                 ip,
-                slot,
+                _slot: slot,
                 shared: self.shared.clone(),
             };
             tunnel.shared.record(
@@ -512,7 +522,13 @@ impl Proxy {
             } else {
                 let mut client = client;
                 let mut upstream = upstream;
-                let copied = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                let copied = tokio::select! {
+                    copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => copied,
+                    reason = revoked(&tunnel, None) => {
+                        close(&tunnel, reason);
+                        Ok((0, 0))
+                    }
+                };
                 let (sent, received) = copied.unwrap_or((0, 0));
                 tracing::info!(
                     agent = %tunnel.agent.name, host = %tunnel.host, address = %ip, port,
@@ -748,7 +764,7 @@ struct Tunnel {
     port: u16,
     ip: IpAddr,
     /// Held for as long as the tunnel, or a connection upgraded inside it, is open.
-    slot: Slot,
+    _slot: Slot,
     shared: Arc<Shared>,
 }
 
@@ -858,7 +874,11 @@ fn report(
         "Forwarded"
     );
     // The path comes from the agent: keep what is remembered of it short.
-    let shown: String = path.chars().take(200).collect();
+    let shown: String = path
+        .chars()
+        .take(200)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
     let with = if secrets.is_empty() {
         String::new()
     } else {
@@ -879,16 +899,9 @@ fn report(
 /// request is judged again, so a deleted agent, a replaced token or a withdrawn
 /// secret takes effect on the next request.
 fn still_allowed(tunnel: &Tunnel) -> Result<Arc<Agent>, Response<Body>> {
-    let policy = tunnel.shared.policy();
-    let current = policy
-        .agent(&tunnel.agent.name)
-        .filter(|a| a.token == tunnel.agent.token);
-    let reason = match current {
-        None => "the agent is no longer valid".to_string(),
-        Some(agent) => match policy.decide(&agent, &tunnel.host, tunnel.ip, tunnel.port) {
-            Decision::Deny(reason) => reason,
-            _ => return Ok(agent),
-        },
+    let reason = match judge(tunnel) {
+        Ok(agent) => return Ok(agent),
+        Err(reason) => reason,
     };
     stats::count("intercepted", 1, &[("result", "refused")]);
     tunnel.shared.record(
@@ -908,12 +921,14 @@ fn still_allowed(tunnel: &Tunnel) -> Result<Arc<Agent>, Response<Body>> {
 async fn forward(
     mut req: Request<Incoming>,
     link: &Link,
-    tunnel: &Tunnel,
+    tunnel: &Arc<Tunnel>,
     h2: bool,
 ) -> Response<Body> {
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    // Read before the policy is: a change in between then shows as a newer version.
+    let version = tunnel.shared.version();
 
     let agent = match still_allowed(tunnel) {
         Ok(agent) => agent,
@@ -1009,7 +1024,8 @@ async fn forward(
     }
 
     if switching && let Some((_, client_side)) = upgrade {
-        switch_protocols(&mut response, protocol, client_side, tunnel.slot.clone());
+        let seen = (!injections.is_empty()).then_some(version);
+        switch_protocols(&mut response, protocol, client_side, tunnel.clone(), seen);
     }
     response.map(BodyExt::boxed)
 }
@@ -1042,12 +1058,62 @@ fn inject(
     Ok(())
 }
 
+/// Judges an open tunnel by the policy in force now; the error is why it is refused.
+fn judge(tunnel: &Tunnel) -> Result<Arc<Agent>, String> {
+    let policy = tunnel.shared.policy();
+    let Some(agent) = policy
+        .agent(&tunnel.agent.name)
+        .filter(|a| a.token == tunnel.agent.token)
+    else {
+        return Err("the agent is no longer valid".to_string());
+    };
+    match policy.decide(&agent, &tunnel.host, tunnel.ip, tunnel.port) {
+        Decision::Deny(reason) => Err(reason),
+        _ => Ok(agent),
+    }
+}
+
+/// Resolves, with the reason, once a relay on this tunnel must stop.
+///
+/// A relay carries bytes with no request to judge, so it is judged when the policy
+/// changes. With `seen`, the policy version under which a secret was sent into the
+/// relayed connection, any later change at all ends it: what the secret is and who
+/// holds it may have changed, and the connection goes on using the old answer.
+async fn revoked(tunnel: &Tunnel, seen: Option<u64>) -> String {
+    let mut changes = tunnel.shared.changed.subscribe();
+    loop {
+        let now = *changes.borrow_and_update();
+        if seen.is_some_and(|seen| seen != now) {
+            return "the policy changed under a connection carrying a secret".to_string();
+        }
+        if let Err(reason) = judge(tunnel) {
+            return reason;
+        }
+        if changes.changed().await.is_err() {
+            return "the proxy is stopping".to_string();
+        }
+    }
+}
+
+/// Records that a relay was cut off.
+fn close(tunnel: &Tunnel, reason: String) {
+    stats::count("relays", 1, &[("result", "revoked")]);
+    tracing::info!(
+        agent = %tunnel.agent.name, host = %tunnel.host, port = tunnel.port,
+        reason, "Closed an open connection"
+    );
+    tunnel
+        .shared
+        .record(&tunnel.agent, &tunnel.host, tunnel.port, "deny", reason);
+}
+
 /// Completes an HTTP/1.1 upgrade: once both sides have switched, relay bytes between them.
 fn switch_protocols(
     response: &mut Response<Incoming>,
     protocol: Option<HeaderValue>,
     client_side: hyper::upgrade::OnUpgrade,
-    slot: Slot,
+    tunnel: Arc<Tunnel>,
+    seen: Option<u64>,
 ) {
     if let Some(protocol) = protocol {
         response.headers_mut().insert(header::UPGRADE, protocol);
@@ -1057,10 +1123,13 @@ fn switch_protocols(
     }
     let upstream_side = hyper::upgrade::on(response);
     tokio::spawn(async move {
-        let _slot = slot;
+        // The tunnel holds the connection slot for as long as the relay runs.
         if let (Ok(client), Ok(upstream)) = (client_side.await, upstream_side.await) {
             let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                reason = revoked(&tunnel, seen) => close(&tunnel, reason),
+            }
         }
     });
 }

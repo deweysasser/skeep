@@ -237,6 +237,11 @@ impl Simp {
 
     /// Sends a raw `CONNECT` and returns the response head.
     async fn connect(&self, target: &str, auth: Option<(&str, &str)>) -> String {
+        self.tunnel(target, auth).await.1
+    }
+
+    /// Sends a raw `CONNECT` and returns the connection and the response head.
+    async fn tunnel(&self, target: &str, auth: Option<(&str, &str)>) -> (TcpStream, String) {
         use base64::Engine;
         let mut stream = TcpStream::connect(self.addr).await.unwrap();
         let auth = auth.map_or(String::new(), |(name, token)| {
@@ -262,7 +267,7 @@ impl Simp {
             }
             head.extend_from_slice(&buf[..n]);
         }
-        String::from_utf8_lossy(&head).into_owned()
+        (stream, String::from_utf8_lossy(&head).into_owned())
     }
 }
 
@@ -791,6 +796,19 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
 
     let (_, activity) = manage(&base, admin, Method::GET, "activity", None).await;
     assert!(activity.to_string().contains("with api-key"), "{activity}");
+
+    // Deleting the agent closes a passthrough tunnel it already has open.
+    let other = Upstream::start(false).await;
+    let target = format!("127.0.0.1:{}", other.port());
+    let (mut open, head) = simp.tunnel(&target, Some(("bot", &new_token))).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (status, _) = manage(&base, admin, Method::DELETE, "agents/bot", None).await;
+    assert_eq!(status, 200);
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), open.read(&mut buf))
+        .await
+        .expect("the tunnel stayed open after its agent was deleted");
+    assert!(read.map_or(true, |n| n == 0), "the tunnel must be closed");
 
     let logs = simp.logs();
     for secret in [

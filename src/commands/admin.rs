@@ -288,7 +288,17 @@ fn table(out: &mut dyn Write, head: &[&str], rows: &[Vec<String>]) -> std::io::R
 
 fn text(value: &Value) -> String {
     match value {
-        Value::String(s) => s.clone(),
+        // Some of this text began with an agent. Nothing in it may drive the terminal.
+        Value::String(s) => s
+            .chars()
+            .flat_map(|c| {
+                let escaped = c.is_control().then(|| c.escape_default());
+                escaped
+                    .into_iter()
+                    .flatten()
+                    .chain((!c.is_control()).then_some(c))
+            })
+            .collect(),
         Value::Null => String::new(),
         Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(","),
         other => other.to_string(),

@@ -107,8 +107,9 @@ Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, 
 token appears once, in the answer that creates or replaces it. Back up `data/` whole: a database without its
 `master.key` cannot be opened.
 
-Passed-through connections that are already open are not closed when an agent is deleted; intercepted ones are
-refused at their next request.
+A change takes effect on connections that are already open. An intercepted tunnel is judged again at each request. A
+passed-through tunnel, or a WebSocket inside an intercepted one, is judged again when the policy changes and closed if
+it is no longer allowed; a WebSocket that was opened with a secret is closed by any policy change.
 
 ## What it does not protect against
 

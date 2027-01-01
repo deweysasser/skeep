@@ -70,7 +70,8 @@ Things that are easy to get wrong here:
 - `forward` must refuse (`421`) before looking up injections when `Host`/`:authority` differs from the `CONNECT` target.
 - Nothing may be forwarded when a step fails. There is no "send it without the secret" path.
 - Before authentication the proxy parses headers and nothing else: no DNS, no target parsing.
-- The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first.
+- The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first. A relay
+  of raw bytes (passthrough, or an upgrade) has no request to judge, so it runs in a `select!` with `revoked`.
 - The UI has no private endpoints and puts server data on the page as text only (`textContent`, never markup). The
   page's CSP allows no inline script.
 - A secret value never goes into an API answer, the audit log or the activity list. A CLI never takes one as an
