@@ -10,18 +10,28 @@
 <header>
   <h1>simp</h1>
   <span id="status"></span>
-  <button id="signout" hidden>Forget token</button>
+  <span id="who"></span>
+  <button id="signout" hidden>Sign out</button>
 </header>
 
 <main id="login" hidden>
-  <form id="login-form">
-    <h2>API token</h2>
-    <p>Paste an API token. The first one is in the <code>admin-token</code> file in the store directory.
-       It is kept for this browser tab only.</p>
-    <input id="login-token" type="password" autocomplete="off" required>
-    <button>Use token</button>
-    <p id="login-error" class="error"></p>
-  </form>
+  <h2>Sign in</h2>
+  <p id="login-error" class="error"></p>
+  <div id="login-oidc" hidden>
+    <a id="login-link" class="button" href="/auth/login">Sign in</a>
+    <p id="login-issuer" class="hint"></p>
+  </div>
+  <details id="login-token-box">
+    <summary>Use an API token</summary>
+    <form id="login-form">
+      <p>On the machine that runs the proxy, run this and open the link it prints:</p>
+      <pre>simp ui</pre>
+      <p>Or paste an API token here. The first one is in the <code>admin-token</code> file in the store
+         directory. Either way it is kept for this browser tab only.</p>
+      <input id="login-token" type="password" autocomplete="off" placeholder="API token" required>
+      <button>Use token</button>
+    </form>
+  </details>
 </main>
 
 <main id="app" hidden>

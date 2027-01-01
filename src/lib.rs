@@ -10,6 +10,7 @@ pub mod io;
 pub mod logging;
 pub mod manage;
 pub mod net;
+pub mod oidc;
 pub mod policy;
 pub mod proxy;
 pub mod secret;

@@ -83,6 +83,7 @@ impl Authority {
     pub fn load_or_create(cert: &Path, key: &Path) -> anyhow::Result<Self> {
         match (cert.exists(), key.exists()) {
             (true, true) => {
+                refuse_if_exposed(key)?;
                 let cert_pem = std::fs::read_to_string(cert)
                     .with_context(|| format!("cannot read {}", cert.display()))?;
                 let key_pem = Zeroizing::new(
@@ -256,6 +257,29 @@ fn write_new(path: &Path, contents: &[u8], private: bool) -> anyhow::Result<()> 
     file.write_all(contents)
         .and_then(|()| file.sync_all())
         .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Refuses a CA key that other users can read: whoever holds it can pose as any site
+/// to every agent.
+fn refuse_if_exposed(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("cannot read {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "{} is accessible to other users (mode {mode:o}); it must be owner-only",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]

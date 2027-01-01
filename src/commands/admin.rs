@@ -48,6 +48,13 @@ pub struct StatusArgs {
     pub api: ApiArgs,
 }
 
+/// Print a link that opens the web UI already signed in.
+#[derive(Debug, Clone, Args)]
+pub struct UiArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
 /// Manage agents.
 #[derive(Debug, Clone, Args)]
 pub struct AgentArgs {
@@ -67,8 +74,9 @@ pub enum AgentCommand {
         /// Let it reach any public address.
         #[arg(long)]
         all_access: bool,
-        /// A secret to grant; repeat for more.
-        #[arg(long = "secret", value_name = "NAME")]
+        /// A secret to grant; repeat for more. `NAME:read`, `NAME:write` or `NAME:GET,POST`
+        /// limits the methods it is used on.
+        #[arg(long = "secret", value_name = "NAME[:METHODS]")]
         secrets: Vec<String>,
     },
     /// Change what an agent is granted. What is not named is kept.
@@ -78,7 +86,8 @@ pub enum AgentCommand {
         #[arg(long, value_name = "BOOL")]
         all_access: Option<bool>,
         /// The secrets it is to have, replacing the current set; repeat for more.
-        #[arg(long = "secret", value_name = "NAME")]
+        /// `NAME:read`, `NAME:write` or `NAME:GET,POST` limits the methods it is used on.
+        #[arg(long = "secret", value_name = "NAME[:METHODS]")]
         secrets: Vec<String>,
         /// Take every secret away.
         #[arg(long, conflicts_with = "secrets")]
@@ -206,6 +215,13 @@ impl ApiArgs {
         Ok(Zeroizing::new(text.trim().to_string()))
     }
 
+    /// A path for one named thing. The name is checked here as the server checks it,
+    /// so that nothing in it can turn the path into a different one.
+    fn named(kind: &str, name: &str) -> anyhow::Result<String> {
+        crate::config::check_name(name)?;
+        Ok(format!("{kind}/{name}"))
+    }
+
     /// Sends one request and returns the answer, or the API's own error message.
     async fn call(
         &self,
@@ -231,10 +247,12 @@ impl ApiArgs {
             .await
             .map_err(|e| anyhow!("cannot reach the API at {}: {}", self.api, e.without_url()))?;
         let status = response.status();
-        let answer: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or(Value::Null);
+        let answer: Option<Value> = serde_json::from_slice(&response.bytes().await?).ok();
         if status.is_success() {
-            Ok(answer)
+            // Anything can answer 200 on a port. Only simp's API answers in JSON.
+            answer.ok_or_else(|| anyhow!("{} did not answer as the simp API does", self.api))
         } else {
+            let answer = answer.unwrap_or(Value::Null);
             bail!(
                 "{}",
                 answer["error"]
@@ -406,18 +424,18 @@ impl AgentArgs {
                 if body.is_empty() {
                     bail!("nothing to change: give --all-access, --secret or --no-secrets");
                 }
-                let path = format!("agents/{name}");
+                let path = ApiArgs::named("agents", name)?;
                 let answer = api.call(Method::PUT, &path, Some(body.into())).await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "updated {name}"))
             }
             AgentCommand::Token { name } => {
-                let path = format!("agents/{name}/token");
+                let path = format!("{}/token", ApiArgs::named("agents", name)?);
                 let answer = api.call(Method::POST, &path, None).await?;
                 show(ctx, api, &answer, credentials)
             }
             AgentCommand::Rm { name } => {
                 let answer = api
-                    .call(Method::DELETE, &format!("agents/{name}"), None)
+                    .call(Method::DELETE, &ApiArgs::named("agents", name)?, None)
                     .await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "deleted {name}"))
             }
@@ -498,13 +516,13 @@ impl SecretArgs {
                 if body.is_empty() {
                     bail!("nothing to change: give a value, or --host and --header");
                 }
-                let url = format!("secrets/{name}");
+                let url = ApiArgs::named("secrets", name)?;
                 let answer = api.call(Method::PUT, &url, Some(body.into())).await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "saved {name}"))
             }
             SecretCommand::Rm { name } => {
                 let answer = api
-                    .call(Method::DELETE, &format!("secrets/{name}"), None)
+                    .call(Method::DELETE, &ApiArgs::named("secrets", name)?, None)
                     .await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "deleted {name}"))
             }
@@ -595,10 +613,54 @@ impl LogArgs {
     }
 }
 
+impl UiArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        // Ask first, so that a link is only printed for a token that works.
+        self.api.call(reqwest::Method::GET, "status", None).await?;
+        let token = self.api.token()?;
+        anyhow::ensure!(
+            token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "the API token has characters that cannot go in a link"
+        );
+        // After the '#', so the browser keeps it and never sends it to a server. The
+        // page takes it from there and removes it from the address.
+        let link = Zeroizing::new(format!(
+            "{}/#token={}",
+            self.api.api.trim_end_matches('/'),
+            token.as_str()
+        ));
+        let mut out = ctx.stdout.clone();
+        writeln!(out, "{}", link.as_str())?;
+        Ok(())
+    }
+}
+
 impl AuditArgs {
     async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
-        let path = format!("audit?limit={}", self.count);
-        let answer = self.api.call(reqwest::Method::GET, &path, None).await?;
+        // The API gives at most 1000 changes at a time; ask again, for the ones
+        // before the last seen, until there are as many as were asked for.
+        let mut all: Vec<Value> = Vec::new();
+        let wanted = self.count as usize;
+        while all.len() < wanted {
+            let page = (wanted - all.len()).min(1000);
+            let before = all
+                .last()
+                .and_then(|c| c["id"].as_i64())
+                .map_or(String::new(), |id| format!("&before={id}"));
+            let path = format!("audit?limit={page}{before}");
+            let answer = self.api.call(reqwest::Method::GET, &path, None).await?;
+            let Value::Array(changes) = answer else {
+                bail!("{} did not answer as the simp API does", self.api.api);
+            };
+            let last = changes.len() < page;
+            all.extend(changes);
+            if last {
+                break;
+            }
+        }
+        let answer = Value::Array(all);
         show(ctx, &self.api, &answer, |out, changes| {
             let rows = rows(changes, |c| {
                 vec![
@@ -630,6 +692,7 @@ macro_rules! runs {
 
 runs! {
     StatusArgs => "status",
+    UiArgs => "ui",
     AgentArgs => "agent",
     SecretArgs => "secret",
     RuleArgs => "rule",

@@ -52,6 +52,8 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
 /// Most addresses tried for one host.
 const MAX_ADDRESSES: usize = 8;
+/// Name lookups in progress at once.
+const MAX_LOOKUPS: usize = 64;
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -169,6 +171,9 @@ pub struct Proxy {
     ca: Arc<Authority>,
     roots: Arc<rustls::RootCertStore>,
     slots: Arc<Semaphore>,
+    /// Name lookups run on a shared pool of threads and cannot be cancelled; this
+    /// keeps slow ones from taking all of it.
+    lookups: Semaphore,
 }
 
 impl Proxy {
@@ -222,6 +227,7 @@ impl Proxy {
             ca: Arc::new(ca),
             roots: Arc::new(roots),
             slots: Arc::new(Semaphore::new(max_connections)),
+            lookups: Semaphore::new(MAX_LOOKUPS),
         })
     }
 
@@ -245,8 +251,8 @@ impl Proxy {
     /// Whether `ip:port` is the management listener. One bound to every interface is
     /// at every address this machine has, public ones included, and those are not
     /// known here; so its port is refused at every address.
-    fn is_management(&self, ip: IpAddr, port: u16) -> bool {
-        self.manage.is_some_and(|m| {
+    fn is_management(manage: Option<SocketAddr>, ip: IpAddr, port: u16) -> bool {
+        manage.is_some_and(|m| {
             m.port() == port && (m.ip().is_unspecified() || canonical(m.ip()) == canonical(ip))
         })
     }
@@ -319,6 +325,10 @@ impl Proxy {
                 header::PROXY_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"simp\""),
             );
+            // A caller that has not proved who it is does not get to keep the
+            // connection, and with it one of the proxy's connection slots.
+            res.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
             return res;
         };
 
@@ -363,13 +373,24 @@ impl Proxy {
         host: &Host,
         port: u16,
     ) -> Result<(TcpStream, IpAddr, Decision), Response<Body>> {
+        let policy = self.shared.policy();
+        // Before any lookup: looking a name up tells the world's name servers about
+        // it, which is a way out for an agent that is allowed nowhere.
+        if !policy.could_allow(agent, host, port) {
+            let reason = "no secret or rule approves this endpoint";
+            self.log_refusal(agent, host, None, port, reason);
+            return Err(text(
+                StatusCode::FORBIDDEN,
+                format!("simp: {host}:{port} denied: {reason}\n"),
+            ));
+        }
         let addresses: Vec<IpAddr> = match host {
             Host::Ip(ip) => vec![*ip],
             Host::Name(name) => {
-                let lookup = tokio::time::timeout(
-                    RESOLVE_TIMEOUT,
-                    tokio::net::lookup_host((name.as_str(), port)),
-                )
+                let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, async {
+                    let _turn = self.lookups.acquire().await;
+                    tokio::net::lookup_host((name.as_str(), port)).await
+                })
                 .await;
                 match lookup {
                     Ok(Ok(found)) => {
@@ -397,17 +418,8 @@ impl Proxy {
         // resolved a second time.
         let mut denial = None;
         let mut failure = None;
-        let policy = self.shared.policy();
         for ip in addresses {
-            // 0.0.0.0 and :: are not destinations; connecting to one reaches this
-            // machine itself, whatever a rule says about the range it sits in.
-            let decision = if canonical(ip).is_unspecified() {
-                Decision::Deny("the unspecified address is not a destination".into())
-            } else if self.is_management(ip, port) {
-                Decision::Deny("that is this proxy's management listener".into())
-            } else {
-                policy.decide(agent, host, ip, port)
-            };
+            let decision = destination(&policy, self.manage, agent, host, ip, port);
             if let Decision::Deny(reason) = decision {
                 denial.get_or_insert((ip, reason));
                 continue;
@@ -499,6 +511,8 @@ impl Proxy {
                 ip,
                 _slot: slot,
                 shared: self.shared.clone(),
+                manage: self.manage,
+                intercept,
             };
             tunnel.shared.record(
                 &tunnel.agent,
@@ -567,10 +581,21 @@ impl Proxy {
             );
         }
         let port = authority.port_u16().unwrap_or(80);
-        let (upstream, ip, _decision) = match self.open(&agent, &host, port).await {
+        let (upstream, ip, decision) = match self.open(&agent, &host, port).await {
             Ok(opened) => opened,
             Err(response) => return response,
         };
+        // A secret is only ever put into a request inside TLS. An endpoint approved
+        // because a secret is bound to it is not approved for anything else.
+        if matches!(decision, Decision::Intercept) {
+            let reason =
+                "a secret is bound to this endpoint; it is reached with CONNECT and TLS only";
+            self.log_refusal(&agent, &host, Some(ip), port, reason);
+            return text(
+                StatusCode::FORBIDDEN,
+                format!("simp: {host}:{port} denied: {reason}\n"),
+            );
+        }
         stats::count("requests", 1, &[("decision", "plain")]);
 
         let started = Instant::now();
@@ -587,11 +612,10 @@ impl Proxy {
         let (mut parts, body) = req.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         parts.uri = origin_form(&parts.uri);
-        parts.headers.insert(
-            header::HOST,
-            HeaderValue::from_str(&host.authority(port, 80))
-                .unwrap_or(HeaderValue::from_static("")),
-        );
+        match HeaderValue::from_str(&host.authority(port, 80)) {
+            Ok(host) => parts.headers.insert(header::HOST, host),
+            Err(_) => return text(StatusCode::BAD_GATEWAY, "simp: the host cannot be sent\n"),
+        };
         let response = sender.send_request(Request::from_parts(parts, body)).await;
         let status = response.as_ref().map_or(502, |r| r.status().as_u16());
         tracing::info!(
@@ -772,6 +796,10 @@ struct Tunnel {
     /// Held for as long as the tunnel, or a connection upgraded inside it, is open.
     _slot: Slot,
     shared: Arc<Shared>,
+    /// The management listener, as the proxy knows it.
+    manage: Option<SocketAddr>,
+    /// How the tunnel was approved when it opened: with a secret, or without.
+    intercept: bool,
 }
 
 /// The upstream side of an intercepted tunnel. It belongs to one agent's tunnel and
@@ -958,11 +986,16 @@ async fn forward(
 
     // TRACE asks the server to send the request back, headers and all, in the body.
     // That would hand an injected secret to the agent, so it is never forwarded.
-    if method == Method::TRACE {
+    // Method names are case-sensitive, but not every server treats them so, and
+    // TRACK is an old name for the same thing. CONNECT has no meaning in here.
+    if ["TRACE", "TRACK", "CONNECT"]
+        .iter()
+        .any(|m| method.as_str().eq_ignore_ascii_case(m))
+    {
         stats::count("intercepted", 1, &[("result", "refused")]);
         return text(
             StatusCode::METHOD_NOT_ALLOWED,
-            "simp: TRACE is not allowed on an intercepted connection\n",
+            format!("simp: {method} is not allowed on an intercepted connection\n"),
         );
     }
 
@@ -986,12 +1019,18 @@ async fn forward(
             .headers
             .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     }
+    if !injections.is_empty() {
+        drop_overrides(&mut parts.headers);
+    }
     if let Err(refusal) = inject(&mut parts.headers, &injections, &agent.name) {
         return refusal;
     }
     if h2 {
         parts.headers.remove(header::HOST);
-        parts.uri = absolute_form(&parts.uri, tunnel);
+        parts.uri = match absolute_form(&parts.uri, tunnel) {
+            Some(uri) => uri,
+            None => return text(StatusCode::BAD_GATEWAY, "simp: the URL cannot be sent\n"),
+        };
         parts.version = Version::HTTP_2;
     } else {
         parts.uri = origin_form(&parts.uri);
@@ -1073,9 +1112,61 @@ fn judge(tunnel: &Tunnel) -> Result<Arc<Agent>, String> {
     else {
         return Err("the agent is no longer valid".to_string());
     };
-    match policy.decide(&agent, &tunnel.host, tunnel.ip, tunnel.port) {
+    let decision = destination(
+        &policy,
+        tunnel.manage,
+        &agent,
+        &tunnel.host,
+        tunnel.ip,
+        tunnel.port,
+    );
+    match decision {
         Decision::Deny(reason) => Err(reason),
+        // A tunnel passed through untouched must not go on once a secret is bound
+        // to its endpoint, nor an intercepted one once nothing is.
+        Decision::Intercept if !tunnel.intercept => {
+            Err("a secret is now bound to this endpoint".to_string())
+        }
+        Decision::Passthrough(_) if tunnel.intercept => {
+            Err("no secret is bound to this endpoint any more".to_string())
+        }
         _ => Ok(agent),
+    }
+}
+
+/// Removes the headers that ask a server to act on another method or path.
+///
+/// A binding can be limited to some methods and paths, and the request was judged
+/// by the ones it really has.
+fn drop_overrides(headers: &mut HeaderMap) {
+    for name in [
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
+        "x-original-url",
+        "x-rewrite-url",
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// The one place a destination is judged, for a new connection and for an open one.
+fn destination(
+    policy: &Policy,
+    manage: Option<SocketAddr>,
+    agent: &Agent,
+    host: &Host,
+    ip: IpAddr,
+    port: u16,
+) -> Decision {
+    // 0.0.0.0 and :: are not destinations; connecting to one reaches this machine
+    // itself, whatever a rule says about the range it sits in.
+    if canonical(ip).is_unspecified() {
+        Decision::Deny("the unspecified address is not a destination".into())
+    } else if Proxy::is_management(manage, ip, port) {
+        Decision::Deny("that is this proxy's management listener".into())
+    } else {
+        policy.decide(agent, host, ip, port)
     }
 }
 
@@ -1225,7 +1316,7 @@ fn origin_form(uri: &Uri) -> Uri {
 }
 
 /// `https://host/path?query`, as HTTP/2 expects.
-fn absolute_form(uri: &Uri, tunnel: &Tunnel) -> Uri {
+fn absolute_form(uri: &Uri, tunnel: &Tunnel) -> Option<Uri> {
     let path = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
@@ -1234,7 +1325,7 @@ fn absolute_form(uri: &Uri, tunnel: &Tunnel) -> Uri {
         .authority(tunnel.host.authority(tunnel.port, 443))
         .path_and_query(path)
         .build()
-        .unwrap_or_else(|_| Uri::from_static("/"))
+        .ok()
 }
 
 fn empty() -> Body {

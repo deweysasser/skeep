@@ -4,8 +4,20 @@
 
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem('simp-token');
+// `simp ui` prints a link that carries the token after the '#'. Take it from there and
+// clear the address, so that it is not left in the address bar or the history.
+if (location.hash.startsWith('#token=')) {
+  token = location.hash.slice('#token='.length);
+  sessionStorage.setItem('simp-token', token);
+  history.replaceState(null, '', location.pathname);
+}
+// Set when a person signed in with OIDC: the browser holds a session cookie this
+// script cannot read, and changes must carry the session's CSRF token.
+let session = null;
 let status = {};
 let tab = 'Agents';
+// The agent whose own screen is open, if any.
+let selected = null;
 let timer = null;
 
 function el(tag, props, ...children) {
@@ -23,32 +35,62 @@ function el(tag, props, ...children) {
 }
 
 async function api(method, path, body) {
+  const headers = { 'content-type': 'application/json' };
+  if (token) headers.authorization = 'Bearer ' + token;
+  else if (session) headers['x-csrf-token'] = session.csrf;
   const response = await fetch('/api/v1/' + path, {
     method,
-    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) {
-    signOut('That token was not accepted.');
+    forget(token ? 'That token was not accepted.' : 'Your sign-in has ended.');
     throw new Error('not signed in');
   }
   if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
   return data;
 }
 
-function signOut(why) {
+// Drops what this page knows and shows the sign-in page.
+async function forget(why) {
   sessionStorage.removeItem('simp-token');
   token = null;
+  session = null;
   clearInterval(timer);
   $('app').hidden = true;
   $('signout').hidden = true;
+  $('who').textContent = '';
+  $('status').textContent = '';
   $('login').hidden = false;
   $('login-error').textContent = why || '';
+  // With OIDC set up, that is the way in; the token is the fallback.
+  const info = await fetch('/auth/info').then((r) => r.json()).catch(() => ({}));
+  $('login-oidc').hidden = !info.oidc;
+  $('login-token-box').open = !info.oidc;
+  if (info.oidc) {
+    let host = info.issuer;
+    try { host = new URL(info.issuer).host; } catch (e) { /* shown as given */ }
+    $('login-link').textContent = 'Sign in with ' + host;
+    $('login-issuer').textContent = 'You will be sent to ' + info.issuer + ' and back.';
+  }
+}
+
+async function signOut() {
+  if (session) {
+    await fetch('/auth/logout', { method: 'POST', headers: { 'x-csrf-token': session.csrf } })
+      .catch(() => {});
+  }
+  forget();
 }
 
 async function start() {
-  if (!token) return signOut();
+  if (!token) {
+    // No token: perhaps the browser holds a session from signing in.
+    const response = await fetch('/api/v1/session').catch(() => null);
+    if (!response || !response.ok) return forget();
+    session = await response.json();
+  }
   try {
     status = await api('GET', 'status');
   } catch (e) {
@@ -57,6 +99,8 @@ async function start() {
   $('login').hidden = true;
   $('app').hidden = false;
   $('signout').hidden = false;
+  $('signout').textContent = session ? 'Sign out' : 'Forget token';
+  $('who').textContent = session ? session.actor.replace(/^user:/, '') : '';
   $('status').replaceChildren(
     'proxy ', el('code', {}, status.proxy), ' · ',
     el('a', { href: status.ca, download: 'simp-ca.pem' }, 'CA certificate'),
@@ -68,6 +112,7 @@ const views = { Agents: agents, Secrets: secrets, Rules: rules, Activity: activi
 
 async function show(name) {
   tab = name;
+  selected = null;
   clearInterval(timer);
   $('message').textContent = '';
   $('tabs').replaceChildren(...Object.keys(views).map((v) =>
@@ -124,111 +169,411 @@ function showCredentials(c) {
     el('button', { onclick: () => { $('once').hidden = true; $('once').replaceChildren(); } }, 'Done'));
 }
 
+// The agent list shows counts only; one agent's secrets and network access are
+// managed on its own screen.
 async function agents() {
-  const [all, known] = await Promise.all([api('GET', 'agents'), api('GET', 'secrets')]);
-  const names = known.map((s) => s.name);
-  const rows = all.map((a) => el('tr', {},
-    el('td', { class: 'mono' }, a.name),
-    el('td', {}, el('input', {
-      type: 'checkbox', checked: a.all_access,
-      onchange: (e) => act(() => api('PUT', 'agents/' + a.name, { all_access: e.target.checked })),
-    })),
-    el('td', {}, el('div', { class: 'checks' }, names.map((n) => el('label', {},
-      el('input', {
-        type: 'checkbox', checked: a.secrets.includes(n),
-        onchange: (e) => act(() => api('PUT', 'agents/' + a.name, {
-          secrets: e.target.checked ? [...a.secrets, n] : a.secrets.filter((s) => s !== n),
-        })),
-      }), n)), names.length ? null : el('span', { class: 'muted' }, 'no secrets defined'))),
-    el('td', { class: 'actions' },
-      el('button', {
-        onclick: () => confirm(`Replace the token of ${a.name}? The old one stops working.`) &&
-          act(async () => showCredentials(await api('POST', `agents/${a.name}/token`))),
-      }, 'New token'), ' ',
-      el('button', {
-        class: 'danger',
-        onclick: () => confirm(`Delete agent ${a.name}?`) && act(() => api('DELETE', 'agents/' + a.name)),
-      }, 'Delete'))));
+  if (selected) return agent(selected);
+  const [all, allRules] = await Promise.all([api('GET', 'agents'), api('GET', 'rules')]);
+  const rows = all.map((a) => {
+    const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
+    return el('tr', {},
+      el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(a.name); } }, a.name)),
+      el('td', {}, a.all_access ? 'any public address' : 'approved endpoints only'),
+      el('td', {}, a.secrets.length),
+      el('td', {}, own),
+      el('td', { class: 'actions' }, el('button', { onclick: () => open(a.name) }, 'Manage')));
+  });
 
   const form = el('form', {
     class: 'add',
     onsubmit: (e) => {
       e.preventDefault();
       const data = new FormData(e.target);
-      act(async () => showCredentials(await api('POST', 'agents', {
-        name: data.get('name'),
-        all_access: data.get('all_access') === 'on',
-        secrets: data.getAll('secret'),
-      })));
+      act(async () => {
+        const made = await api('POST', 'agents', {
+          name: data.get('name'),
+          all_access: data.get('all_access') === 'on',
+          secrets: [],
+        });
+        selected = made.name;
+        showCredentials(made);
+      });
     },
   },
     el('h3', {}, 'New agent'),
-    field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9._-]{1,64}' }),
+    field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
     el('label', { class: 'check' }, el('input', { type: 'checkbox', name: 'all_access' }),
       'All access (any public address)'),
-    el('div', { class: 'wide checks' }, names.map((n) => el('label', {},
-      el('input', { type: 'checkbox', name: 'secret', value: n }), n))),
-    el('div', {}, el('button', {}, 'Create agent')));
+    el('div', {}, el('button', {}, 'Create agent')),
+    el('p', { class: 'wide muted' }, 'Secrets and network access are set on the agent\'s own screen.'));
 
-  return [table(['Agent', 'All access', 'Secrets', ''], rows), form];
+  return [table(['Agent', 'Default access', 'Secrets', 'Own rules', ''], rows), form];
 }
 
-function describe(b) {
+function open(name) {
+  selected = name;
+  $('message').textContent = '';
+  redraw();
+}
+
+function target(r) {
+  return (r.host || r.cidr) + (r.ports ? ' : ' + r.ports.join(', ') : '');
+}
+
+// Reads a rule target and ports as typed into a form.
+function ruleFrom(data) {
+  const where = data.get('target').trim();
+  const isCidr = /^[0-9a-fA-F:.]+(\/\d+)?$/.test(where) && (where.includes('/') || where.includes(':'));
+  const rule = { action: data.get('action'), [isCidr ? 'cidr' : 'host']: where };
+  if (data.get('ports')) rule.ports = list(data.get('ports')).map(Number);
+  return rule;
+}
+
+// One agent: what it may use and where it may connect.
+async function agent(name) {
+  const [all, known, allRules] = await Promise.all([
+    api('GET', 'agents'), api('GET', 'secrets'), api('GET', 'rules')]);
+  const a = all.find((x) => x.name === name);
+  if (!a) {
+    selected = null;
+    return agents();
+  }
+  const put = (change) => act(() => api('PUT', 'agents/' + a.name, change));
+  const back = el('a', { href: '#', onclick: (e) => { e.preventDefault(); selected = null; redraw(); } }, '← All agents');
+
+  const head = el('div', { class: 'bar' },
+    el('h2', { class: 'mono' }, a.name),
+    el('button', {
+      onclick: () => confirm(`Replace the token of ${a.name}? The old one stops working.`) &&
+        act(async () => showCredentials(await api('POST', `agents/${a.name}/token`))),
+    }, 'New token'),
+    el('button', {
+      class: 'danger',
+      onclick: () => confirm(`Delete agent ${a.name}?`) &&
+        act(async () => { await api('DELETE', 'agents/' + a.name); selected = null; }),
+    }, 'Delete agent'));
+
+  // Secrets: only the granted ones are listed; another is found by typing its name.
+  const grants = a.secrets.map(grantOf);
+  const setGrants = (next) => put({ secrets: next.map(grantText) });
+  const granted = grants.map((g) => ({ ...known.find((s) => s.name === g.name), grant: g }));
+  const others = known.filter((s) => !grants.some((g) => g.name === s.name));
+  const secretRows = granted.map((s) => el('tr', {},
+    el('td', { class: 'mono' }, s.name),
+    el('td', {}, methodBoxes(s.grant.methods, (words) => {
+      if (!words.length) {
+        $('message').textContent = 'Tick Read or Write, or name a method. To take the secret away, withdraw it.';
+        return;
+      }
+      setGrants(grants.map((g) => (g.name === s.name ? { name: g.name, methods: expand(words) } : g)));
+    })),
+    el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b, s.grant)))),
+    el('td', { class: 'actions' }, el('button', {
+      class: 'danger', onclick: () => setGrants(grants.filter((g) => g.name !== s.name)),
+    }, 'Withdraw'))));
+  const grant = el('form', {
+    class: 'inline',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const pick = new FormData(e.target).get('secret').trim();
+      if (!others.some((s) => s.name === pick)) {
+        $('message').textContent = `No secret named ${pick} is left to grant.`;
+        return;
+      }
+      const words = wordsIn(e.target);
+      if (!words.length) {
+        $('message').textContent = 'Tick Read or Write, or name a method.';
+        return;
+      }
+      setGrants([...grants, { name: pick, methods: expand(words) }]);
+    },
+  },
+    el('input', { name: 'secret', list: 'grantable', required: true, autocomplete: 'off',
+      placeholder: others.length ? `Find a secret (${others.length} more)` : 'No more secrets' }),
+    el('datalist', { id: 'grantable' }, others.map((s) => el('option', { value: s.name }))),
+    methodBoxes(READ),
+    el('button', { disabled: !others.length }, 'Grant'));
+
+  // Network: rules naming this agent can be changed here; the rest are shown so the
+  // whole picture is on one screen.
+  const mine = allRules.filter((r) => r.agents && r.agents.includes(a.name));
+  const everyone = allRules.filter((r) => !r.agents);
+  const ruleRows = mine.map((r) => {
+    const shared = r.agents.filter((n) => n !== a.name);
+    return el('tr', {},
+      el('td', { class: r.action }, r.action),
+      el('td', { class: 'mono' }, target(r)),
+      el('td', { class: 'muted' }, shared.length ? 'also ' + shared.join(', ') : ''),
+      el('td', { class: 'actions' }, shared.length
+        ? el('span', { class: 'muted' }, 'shared: change it under Rules')
+        : el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Remove')));
+  });
+  const addRule = el('form', {
+    class: 'inline',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const rule = ruleFrom(new FormData(e.target));
+      rule.agents = [a.name];
+      act(() => api('POST', 'rules', rule));
+    },
+  },
+    el('select', { name: 'action' }, el('option', {}, 'allow'), el('option', {}, 'deny')),
+    el('input', { name: 'target', required: true, placeholder: 'host, *.domain or 10.0.0.0/8' }),
+    el('input', { name: 'ports', placeholder: 'ports (any)' }),
+    el('button', {}, 'Add'));
+
+  const implied = granted.flatMap((s) => s.bindings.map((b) => el('tr', {},
+    el('td', { class: 'intercept' }, 'allow'),
+    el('td', { class: 'mono' }, `${b.host} : ${b.port}`),
+    el('td', { class: 'muted' }, 'secret ' + s.name))));
+  const inherited = everyone.map((r) => el('tr', {},
+    el('td', { class: r.action }, r.action),
+    el('td', { class: 'mono' }, target(r)),
+    el('td', { class: 'muted' }, 'every agent')));
+
+  return [
+    back, head,
+    el('h3', {}, `Secrets (${granted.length})`),
+    granted.length ? table(['Secret', 'Granted for', 'Used on', ''], secretRows) : el('p', { class: 'muted' }, 'None granted.'),
+    grant,
+    el('h3', {}, 'Network access'),
+    el('label', { class: 'check' },
+      el('input', { type: 'checkbox', checked: a.all_access, onchange: (e) => put({ all_access: e.target.checked }) }),
+      'All access: any public address. Private addresses still need an allow rule.'),
+    mine.length ? table(['', 'Destination', '', ''], ruleRows) : el('p', { class: 'muted' }, 'No rules of its own.'),
+    addRule,
+    implied.length || inherited.length ? el('details', {},
+      el('summary', {}, `Also applies (${implied.length + inherited.length}): from its secrets and from rules for every agent`),
+      table(['', 'Destination', 'Why'], [...implied, ...inherited])) : null,
+    el('p', { class: 'muted' }, 'A deny beats everything. An allow passes the connection through untouched.'),
+  ];
+}
+
+// "Read" and "write" are names for sets of methods. Write includes read.
+const READ = ['GET', 'HEAD', 'OPTIONS'];
+const WRITE = [...READ, 'POST', 'PUT', 'PATCH', 'DELETE'];
+
+// Turns words as the server keeps them (methods, `read`, `write`, `*`) into the
+// methods they stand for. No list, or a `*`, is every method: null.
+function expand(words) {
+  if (!words || words.includes('*')) return null;
+  const set = [];
+  for (const word of words) {
+    const lower = word.toLowerCase();
+    const named = lower === 'read' ? READ : lower === 'write' ? WRITE : [word.toUpperCase()];
+    for (const m of named) if (!set.includes(m)) set.push(m);
+  }
+  return set;
+}
+
+// How a set of methods reads on the page.
+function methods(set) {
+  if (!set) return 'any method';
+  if (!set.length) return 'no method';
+  const has = (group) => group.every((m) => set.includes(m));
+  const group = has(WRITE) ? WRITE : has(READ) ? READ : [];
+  const rest = set.filter((m) => !group.includes(m));
+  const name = group === WRITE ? ['read', 'write'] : group === READ ? ['read'] : [];
+  return [...name, ...rest].join(', ');
+}
+
+// What both sets allow.
+function both(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return a.filter((m) => b.includes(m));
+}
+
+// A grant is written `name` (every method) or `name:` and the methods.
+function grantOf(text) {
+  const at = text.indexOf(':');
+  if (at < 0) return { name: text, methods: null };
+  return { name: text.slice(0, at), methods: expand(text.slice(at + 1).split(',')) };
+}
+
+function grantText(g) {
+  return g.methods ? `${g.name}:${g.methods.join(',')}` : g.name;
+}
+
+// The Read and Write boxes and a field for other methods. The set meant is
+// everything the three name together; `*` in the field is every method.
+// `onchange`, when given, is called with the words after each change.
+function methodBoxes(set, onchange) {
+  const has = (group) => !set || group.every((m) => set.includes(m));
+  const write = has(WRITE);
+  const read = write || has(READ);
+  const covered = write ? WRITE : read ? READ : [];
+  const other = set ? set.filter((m) => !covered.includes(m)).join(', ') : '*';
+  const box = el('span', { class: 'methods' });
+  const changed = () => onchange && onchange(wordsIn(box));
+  const r = el('input', { type: 'checkbox', name: 'read', checked: read });
+  const w = el('input', { type: 'checkbox', name: 'write', checked: write });
+  const o = el('input', { name: 'other', value: other, placeholder: 'other methods', size: '14',
+    title: 'More methods, with commas between. * is every method.', autocomplete: 'off' });
+  o.addEventListener('change', changed);
+  // Ticking Write ticks Read; unticking Read unticks Write. Unticking a box on a
+  // set that was every method drops the `*`, or the box would mean nothing.
+  const unticked = (input) => { if (!input.checked && o.value.trim() === '*') o.value = ''; };
+  w.addEventListener('change', () => { if (w.checked) r.checked = true; unticked(w); changed(); });
+  r.addEventListener('change', () => { if (!r.checked) w.checked = false; unticked(r); changed(); });
+  box.append(
+    el('label', { title: READ.join(', ') }, r, 'Read'),
+    el('label', { title: 'Read, and ' + WRITE.slice(READ.length).join(', ') }, w, 'Write'),
+    o);
+  return box;
+}
+
+// The words chosen in a `methodBoxes`, or in a form that holds one.
+function wordsIn(box) {
+  const input = (name) => box.querySelector(`input[name=${name}]`);
+  const words = list(input('other').value);
+  if (input('write').checked) words.unshift('write');
+  else if (input('read').checked) words.unshift('read');
+  return words;
+}
+
+// Where a secret is injected. With a grant, the methods are those that the binding
+// and the grant both allow.
+function describe(b, grant) {
   const where = `${b.host}:${b.port}${b.path || ''}`;
   const how = `${b.header}: ${b.format.replace('{secret}', '•••')}`;
-  return `${b.methods ? b.methods.join(',') + ' ' : ''}${where} → ${how}`;
+  let set = expand(b.methods);
+  if (grant) set = both(set, grant.methods);
+  if (set && !set.length) return `never: the grant and ${where} share no method`;
+  return `${set ? methods(set) + ' → ' : ''}${where} → ${how}`;
+}
+
+// The fields of one binding, filled from `b` when one is being edited.
+function bindingFields(b) {
+  b = b || { port: 443, header: 'Authorization', format: 'Bearer {secret}', methods: ['write'] };
+  return [
+    field('Host (api.example.com or *.example.com)', { name: 'host', required: true, value: b.host }),
+    field('Port', { name: 'port', type: 'number', value: String(b.port), min: '1', max: '65535' }),
+    field('Path prefix (optional)', { name: 'path', placeholder: '/v1', value: b.path }),
+    field('Header', { name: 'header', required: true, value: b.header }),
+    field('Format', { name: 'format', value: b.format }),
+    el('div', { class: 'wide' }, 'Methods ', methodBoxes(expand(b.methods))),
+  ];
+}
+
+// Reads a binding back out of a form made with `bindingFields`.
+function bindingFrom(form) {
+  const data = new FormData(form);
+  const binding = {
+    host: data.get('host').trim(),
+    port: Number(data.get('port')) || 443,
+    header: data.get('header').trim(),
+    format: data.get('format') || '{secret}',
+  };
+  if (data.get('path')) binding.path = data.get('path');
+  const words = wordsIn(form);
+  if (!words.length) throw new Error('Tick Read or Write, or name a method.');
+  // Every method is said by leaving the list out.
+  if (!words.includes('*')) binding.methods = expand(words);
+  return binding;
 }
 
 async function secrets() {
+  if (selected) return secret(selected);
   const all = await api('GET', 'secrets');
   const rows = all.map((s) => el('tr', {},
-    el('td', { class: 'mono' }, s.name),
+    el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(s.name); } }, s.name)),
     el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b)))),
-    el('td', {}, s.agents.join(', ') || el('span', { class: 'muted' }, 'nobody')),
-    el('td', { class: 'actions' },
-      el('button', {
-        onclick: () => {
-          const value = prompt(`New value for ${s.name}. The current value cannot be shown.`);
-          if (value) act(() => api('PUT', 'secrets/' + s.name, { value }));
-        },
-      }, 'Replace value'), ' ',
-      el('button', {
-        class: 'danger',
-        onclick: () => confirm(`Delete secret ${s.name}? Agents lose it.`) &&
-          act(() => api('DELETE', 'secrets/' + s.name)),
-      }, 'Delete'))));
+    el('td', {}, s.agents.length),
+    el('td', { class: 'actions' }, el('button', { onclick: () => open(s.name) }, 'Edit'))));
 
   const form = el('form', {
     class: 'add',
     onsubmit: (e) => {
       e.preventDefault();
       const data = new FormData(e.target);
-      const binding = {
-        host: data.get('host'),
-        port: Number(data.get('port')) || 443,
-        header: data.get('header'),
-        format: data.get('format') || '{secret}',
-      };
-      if (data.get('path')) binding.path = data.get('path');
-      if (data.get('methods')) binding.methods = list(data.get('methods'));
       act(async () => {
-        await api('PUT', 'secrets/' + data.get('name'), { value: data.get('value'), bindings: [binding] });
+        await api('PUT', 'secrets/' + data.get('name'), { value: data.get('value'), bindings: [bindingFrom(e.target)] });
         e.target.reset();
       });
     },
   },
     el('h3', {}, 'New secret'),
-    field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9._-]{1,64}' }),
+    field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
     field('Value (never shown again)', { name: 'value', type: 'password', required: true, autocomplete: 'off' }),
-    field('Host (api.example.com or *.example.com)', { name: 'host', required: true }),
-    field('Port', { name: 'port', type: 'number', value: '443', min: '1', max: '65535' }),
-    field('Path prefix (optional)', { name: 'path', placeholder: '/v1' }),
-    field('Methods (optional)', { name: 'methods', placeholder: 'GET, POST' }),
-    field('Header', { name: 'header', required: true, value: 'Authorization' }),
-    field('Format', { name: 'format', value: 'Bearer {secret}' }),
+    bindingFields(),
     el('div', {}, el('button', {}, 'Save secret')));
 
-  return [table(['Secret', 'Injected into', 'Granted to', ''], rows), form];
+  return [table(['Secret', 'Injected into', 'Agents', ''], rows), form];
+}
+
+// One secret: its value can be replaced, and each place it is injected can be
+// changed, removed or added to.
+async function secret(name) {
+  const s = (await api('GET', 'secrets')).find((x) => x.name === name);
+  if (!s) {
+    selected = null;
+    return secrets();
+  }
+  const save = (bindings) => act(() => api('PUT', 'secrets/' + s.name, { bindings: bindings() }));
+  const back = el('a', { href: '#', onclick: (e) => { e.preventDefault(); selected = null; redraw(); } }, '← All secrets');
+  const head = el('div', { class: 'bar' },
+    el('h2', { class: 'mono' }, s.name),
+    el('button', {
+      class: 'danger',
+      onclick: () => confirm(`Delete secret ${s.name}? Agents lose it.`) &&
+        act(async () => { await api('DELETE', 'secrets/' + s.name); selected = null; }),
+    }, 'Delete secret'));
+
+  const value = el('form', {
+    class: 'inline',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const input = e.target.elements.value;
+      act(async () => {
+        await api('PUT', 'secrets/' + s.name, { value: input.value });
+        $('message').textContent = 'The value was replaced.';
+      });
+    },
+  },
+    el('input', { name: 'value', type: 'password', required: true, autocomplete: 'off',
+      placeholder: 'New value (the current one cannot be shown)' }),
+    el('button', {}, 'Replace value'));
+
+  const forms = s.bindings.map((b, i) => el('form', {
+    class: 'add',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const form = e.target;
+      save(() => s.bindings.map((old, j) => (j === i ? bindingFrom(form) : old)));
+    },
+  },
+    bindingFields(b),
+    el('div', {},
+      el('button', {}, 'Save'), ' ',
+      el('button', {
+        type: 'button', class: 'danger', disabled: s.bindings.length === 1,
+        title: s.bindings.length === 1 ? 'A secret is injected somewhere; delete the secret instead.' : null,
+        onclick: () => save(() => s.bindings.filter((_, j) => j !== i)),
+      }, 'Remove'))));
+
+  const add = el('form', {
+    class: 'add',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const form = e.target;
+      save(() => [...s.bindings, bindingFrom(form)]);
+    },
+  },
+    el('h3', {}, 'Inject it somewhere else too'),
+    bindingFields(),
+    el('div', {}, el('button', {}, 'Add')));
+
+  return [
+    back, head,
+    el('h3', {}, 'Value'), value,
+    el('h3', {}, `Injected into (${s.bindings.length})`), ...forms,
+    add,
+    el('h3', {}, `Granted to (${s.agents.length})`),
+    s.agents.length
+      ? el('p', { class: 'mono' }, s.agents.join(', '))
+      : el('p', { class: 'muted' }, 'Nobody. Grant it on an agent\'s screen.'),
+  ];
 }
 
 async function rules() {
@@ -248,10 +593,7 @@ async function rules() {
     onsubmit: (e) => {
       e.preventDefault();
       const data = new FormData(e.target);
-      const target = data.get('target').trim();
-      const isCidr = /^[0-9a-fA-F:.]+(\/\d+)?$/.test(target) && (target.includes('/') || target.includes(':'));
-      const rule = { action: data.get('action'), [isCidr ? 'cidr' : 'host']: target };
-      if (data.get('ports')) rule.ports = list(data.get('ports')).map(Number);
+      const rule = ruleFrom(data);
       if (data.get('agents')) rule.agents = list(data.get('agents'));
       act(async () => { await api('POST', 'rules', rule); e.target.reset(); });
     },

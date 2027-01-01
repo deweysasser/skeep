@@ -20,14 +20,18 @@ Working:
 - **Passthrough**: for a host approved by a rule, or any public address for an agent with `all_access`, simp relays
   bytes untouched.
 - **Deny** for everything else. Private addresses are never reached by `all_access`, only by a rule or a secret.
-- Plain `http://` requests are forwarded when the destination is approved, and never carry a secret.
+- Plain `http://` requests are forwarded when a rule or `all_access` approves the destination, and never carry a
+  secret. An endpoint approved only because a secret is bound to it is refused in plain HTTP.
+- A name is looked up only when something could approve it for that agent, so an agent that may reach nothing cannot
+  send data out through DNS. An agent with `all_access`, or covered by a rule about addresses, still causes lookups.
 
 - **Managed mode** (`[store]` in the configuration): agents, secrets and rules live in SQLite with secret values
   sealed under a master key, and are changed while the proxy runs through the API, the `simp agent`, `secret` and
   `rule` commands, or the UI. A change takes effect on the next request. See "Managed mode" below.
 
-Not built yet: users, OIDC login and the admin/user grant model (there is one API token with every right), API
-tokens beyond the first, agent expiry, an OpenAPI document, 1Password and OAuth sources, injection other than by
+Not built yet: users and the admin/user grant model (whoever signs in is an administrator or is refused), API
+tokens beyond the first, TLS on either listener (put the management listener behind a reverse proxy when it is not on
+loopback; agent tokens cross the proxy listener in clear), agent expiry, an OpenAPI document, 1Password and OAuth sources, injection other than by
 header, the server-name check on passthrough connections, per-agent connection limits and idle
 timeouts. WebSocket upgrade through an intercepted connection is written but has no test.
 
@@ -87,14 +91,32 @@ listen = "127.0.0.1:3129"     # the API and the UI
 ```
 
 With `[store]`, the file defines no secrets, agents or rules. The first start writes an API token to
-`data/admin-token`. The UI is at the `[manage]` address and asks for that token. The commands read it from
-`--token-file` (default `data/admin-token`) or `SIMP_API_TOKEN`, and reach the API at `--api` or `SIMP_API`:
+`data/admin-token`. The commands read it from `--token-file` (default `data/admin-token`) or `SIMP_API_TOKEN`, and
+reach the API at `--api` or `SIMP_API`.
+
+People sign in to the UI, at the `[manage]` address, with OIDC:
+
+```toml
+[oidc]
+issuer = "https://auth.example.com/application/o/simp/"   # exactly as the provider names itself
+client_id = "simp"
+client_secret_file = "oidc-client-secret"   # leave out for a public client; PKCE is always used
+public_url = "https://simp.example.com"     # how a browser reaches the UI; https unless on this machine
+admins = ["you@example.com"]                # subjects, or email addresses the provider has verified
+admin_group = "simp-admins"                 # and/or a group from the `groups` claim
+```
+
+Register `<public_url>/auth/callback` as the redirect address at the provider. There is no user model yet: someone
+who signs in and is not an administrator is refused. A session lasts 12 hours and does not survive a restart. Without
+`[oidc]`, or to get in before it works, `simp ui` prints a link that opens the UI signed in with the API token.
 
 ```bash
+simp ui                                                # a link to the UI, signed in with the API token
 simp status
 printf %s "$KEY" | simp secret set github --host api.github.com --header Authorization --format 'Bearer {secret}'
 simp agent add claude --all-access --secret github     # prints the agent's token, once
-simp agent set claude --no-secrets                     # takes effect on the agent's next request
+simp agent set claude --secret github:read             # read methods only; takes effect on the next request
+simp agent set claude --no-secrets                     # takes every secret away
 simp agent token claude                                # replaces the token
 simp rule add allow 10.0.0.5 --port 443 --agent claude
 simp rule add deny '*.example.com'
@@ -102,8 +124,14 @@ simp log                                               # what the proxy has just
 simp audit                                             # management changes
 ```
 
+A secret's binding and a grant each name the methods they cover: `read` (`GET`, `HEAD`, `OPTIONS`), `write` (read,
+and `POST`, `PUT`, `PATCH`, `DELETE`), single methods, or any mix, as in `github:read,DELETE`. Leaving them out means
+every method. The secret is injected only on a method that both the binding and the grant allow.
+
 Every command takes `--json`. The API is under `/api/v1/` (`status`, `secrets`, `agents`, `rules`, `activity`,
-`audit`) with `Authorization: Bearer <token>`; the UI uses nothing else. No answer contains a secret value. An agent
+`audit`, `session`) with `Authorization: Bearer <token>`, or with the session cookie of a signed-in person plus,
+for any change, the session's CSRF token in `X-CSRF-Token`; the UI uses nothing else. `audit` gives at most 1000
+changes at a time and takes `before=<id>` for older ones. No answer contains a secret value. An agent
 token appears once, in the answer that creates or replaces it. Back up `data/` whole: a database without its
 `master.key` cannot be opened.
 

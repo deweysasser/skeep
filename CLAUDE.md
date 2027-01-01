@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, configured from one TOML file. A first cut
 of steps 2 and 3 is built: with `[store]` in the configuration, agents, secrets and rules live in SQLite and are
-managed through an HTTP API, CLI commands and a web UI. It has one administrator (one API token); there is no user
-model or OIDC yet. `README.md` lists what works and what does not.
+managed through an HTTP API, CLI commands and a web UI. People sign in to the UI with OIDC (`[oidc]`); whoever signs
+in is an administrator or is refused, for there is no user model yet. Programs use the one API token. `README.md` lists what works and what does not.
 
 Rust, started from the `deweysasser/rust-program` template (git remote `template`). Keep the template's behaviour (CLI
 and logging flags, metrics, Makefile targets, CI, image, release process); adding to it is fine, changing or removing
@@ -53,8 +53,12 @@ The proxy is layered so that every decision is a pure function that can be teste
 - **`store.rs`**: SQLite. Every change is one transaction that ends by building the whole policy; an invalid result
   rolls back. Secret values are sealed (AES-256-GCM, key derived from `master.key`, the secret's name as associated
   data) and leave the store only inside a `Policy`.
-- **`manage.rs`**: the management API (`/api/v1/`, bearer token, no cookies) and the static UI in `src/ui/`. After a
-  change commits it calls `Shared::set_policy` while still holding the store lock.
+- **`manage.rs`**: the management API (`/api/v1/`) and the static UI in `src/ui/`. A caller is an API token
+  (`Authorization: Bearer`) or an OIDC session (cookie, plus `X-CSRF-Token` on anything but `GET`); sessions live in
+  memory. `/auth/login`, `/auth/callback`, `/auth/logout` are here. After a change commits it calls
+  `Shared::set_policy` while still holding the store lock.
+- **`oidc.rs`**: authorization code flow with PKCE. `verify` is the pure check of an ID token (signature against the
+  provider's keys, RS256 or ES256 only, then issuer, audience, expiry, nonce); `testing::Signer` makes tokens for tests.
 - **`commands/admin.rs`**: `status`, `agent`, `secret`, `rule`, `log`, `audit`. They are API clients and nothing more.
 - **`ca.rs`**: loads or creates the CA, mints leaf certificates, caches a `rustls::ServerConfig` per host and protocol.
 - **`proxy.rs`**: the listener. `request` authenticates, then `connect` (or `plain_http`) calls `open`, which resolves
@@ -70,6 +74,9 @@ Things that are easy to get wrong here:
 - `forward` must refuse (`421`) before looking up injections when `Host`/`:authority` differs from the `CONNECT` target.
 - Nothing may be forwarded when a step fails. There is no "send it without the secret" path.
 - Before authentication the proxy parses headers and nothing else: no DNS, no target parsing.
+- No name is looked up before `Policy::could_allow` says something could approve it. It must never say no where
+  `decide` could say yes.
+- A destination is judged in one place, `destination` in `proxy.rs`, for a new connection and for an open one.
 - The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first. A relay
   of raw bytes (passthrough, or an upgrade) has no request to judge, so it runs in a `select!` with `revoked`.
 - The UI has no private endpoints and puts server data on the page as text only (`textContent`, never markup). The

@@ -31,10 +31,10 @@ impl ServeArgs {
         let store = config
             .store
             .as_ref()
-            .map(|c| Store::open(&c.dir).map(|store| (store, c.listen)))
+            .map(|c| Store::open(&c.dir).map(|store| (store, c.listen, c.oidc.clone())))
             .transpose()?;
         let policy = match &store {
-            Some((store, _)) => store
+            Some((store, _, _)) => store
                 .policy()
                 .context("the store holds an invalid policy")?,
             None => config.policy,
@@ -48,7 +48,7 @@ impl ServeArgs {
         let address = listener.local_addr()?;
 
         let manage = match store {
-            Some((store, listen)) => {
+            Some((store, listen, oidc)) => {
                 let listener = TcpListener::bind(listen)
                     .await
                     .with_context(|| format!("cannot listen on {listen}"))?;
@@ -59,7 +59,17 @@ impl ServeArgs {
                     token_file = %store.admin_token_path().display(),
                     "Managing"
                 );
-                let manage = Arc::new(Manage::new(store, proxy.shared(), address, proxy.ca_pem()));
+                let oidc = oidc.map(crate::oidc::Oidc::new).transpose()?;
+                if let Some(oidc) = &oidc {
+                    tracing::info!(issuer = %oidc.settings().issuer, "People sign in with OIDC");
+                }
+                let manage = Arc::new(Manage::new(
+                    store,
+                    proxy.shared(),
+                    address,
+                    proxy.ca_pem(),
+                    oidc,
+                ));
                 Some(tokio::spawn(manage.serve(listener, ctx.cancel.clone())))
             }
             None => None,

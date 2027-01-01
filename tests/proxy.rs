@@ -552,6 +552,21 @@ async fn connections_are_refused_without_approval() {
     }
     assert_eq!(upstream.hits(), 0);
 
+    // A caller that is not an agent does not keep its connection.
+    let head = simp.connect(&target, None).await.to_ascii_lowercase();
+    assert!(head.contains("connection: close"), "{head:?}");
+
+    // An agent that may reach nothing causes no name lookup: it is refused for what
+    // it is, where an agent with all access is told the name does not resolve.
+    let head = simp
+        .connect("no-such-name.invalid:443", Some(("nothing", TOKEN)))
+        .await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head:?}");
+    let head = simp
+        .connect("no-such-name.invalid:443", Some(("roamer", TOKEN)))
+        .await;
+    assert!(head.starts_with("HTTP/1.1 502"), "{head:?}");
+
     let head = simp.connect(&target, Some(("granted", TOKEN))).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
     assert!(!simp.logs().contains(TOKEN));
@@ -589,10 +604,24 @@ async fn plain_http_is_forwarded_when_allowed_and_carries_no_secret() {
     assert_eq!(response.status(), 200);
     assert_eq!(json(response).await["path"], "/v1/models");
 
-    // This agent holds a secret for the host, but it is never sent in clear text.
+    // This agent reaches the host only because a secret is bound to it, and a
+    // secret is never sent in clear text: the request is refused, not sent bare.
     let granted = simp.client("granted", &simp.ca_pem()).build().unwrap();
-    let seen = json(granted.get(&url).send().await.unwrap()).await;
-    assert!(seen["headers"].get("x-api-key").is_none(), "{seen}");
+    let hits = upstream.hits();
+    let response = granted.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("CONNECT and TLS only")
+    );
+    assert_eq!(
+        upstream.hits(),
+        hits,
+        "nothing may reach the upstream server"
+    );
 
     let refused = simp.client("nothing", &simp.ca_pem()).build().unwrap();
     assert_eq!(refused.get(&url).send().await.unwrap().status(), 403);
@@ -820,4 +849,303 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         assert!(!logs.contains(secret), "a secret reached the log");
     }
     let _ = std::fs::remove_file(ca);
+}
+
+/// A stand-in for an OIDC provider: it publishes a key, and its token endpoint signs
+/// whatever claims the test has set.
+struct Idp {
+    issuer: String,
+    claims: Arc<std::sync::Mutex<serde_json::Value>>,
+    forms: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Idp {
+    async fn start() -> Self {
+        use http_body_util::BodyExt;
+        use serde_json::json;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let signer = Arc::new(simp::oidc::testing::Signer::new("test-key"));
+        let claims = Arc::new(std::sync::Mutex::new(json!({})));
+        let forms = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = (issuer.clone(), signer, claims.clone(), forms.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let (issuer, signer, claims, forms) = state.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let answer = match path.as_str() {
+                                "/.well-known/openid-configuration" => json!({
+                                    "issuer": issuer,
+                                    "authorization_endpoint": format!("{issuer}/authorize"),
+                                    "token_endpoint": format!("{issuer}/token"),
+                                    "jwks_uri": format!("{issuer}/jwks"),
+                                }),
+                                "/jwks" => json!({ "keys": [signer.jwk()] }),
+                                "/token" => {
+                                    forms
+                                        .lock()
+                                        .unwrap()
+                                        .push(String::from_utf8_lossy(&body).into_owned());
+                                    let claims = claims.lock().unwrap().clone();
+                                    json!({ "token_type": "Bearer", "id_token": signer.token(&claims) })
+                                }
+                                _ => json!({ "error": "not_found" }),
+                            };
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                                answer.to_string(),
+                            ))))
+                        }
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            issuer,
+            claims,
+            forms,
+        }
+    }
+}
+
+/// The value of one field in a query string or form body.
+fn field(text: &str, name: &str) -> Option<String> {
+    let query = text.split_once('?').map_or(text, |(_, q)| q);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .map(str::to_string)
+}
+
+/// The value of a cookie the response sets, and the whole `Set-Cookie` line.
+fn set_cookie(response: &reqwest::Response, name: &str) -> Option<(String, String)> {
+    response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|line| {
+            let value = line.strip_prefix(name)?.strip_prefix('=')?;
+            let value = value.split(';').next()?.to_string();
+            (!value.is_empty()).then(|| (value, line.to_string()))
+        })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
+    use base64::Engine;
+    use serde_json::json;
+
+    let idp = Idp::start().await;
+    // The address people use must be in the configuration before the listener is up.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let base = format!("http://127.0.0.1:{port}");
+    let simp = Simp::start(
+        "oidc",
+        &format!(
+            "[store]\ndir = \"data\"\n[manage]\nlisten = \"127.0.0.1:{port}\"\n\
+             [oidc]\nissuer = \"{}\"\nclient_id = \"simp\"\npublic_url = \"{base}\"\n\
+             admins = [\"boss@example.com\"]\n",
+            idp.issuer
+        ),
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let now = jiff_now();
+    let claims = |nonce: &str, email: &str| {
+        json!({
+            "iss": idp.issuer, "aud": "simp", "sub": "subject-1", "exp": now + 300,
+            "nonce": nonce, "email": email, "email_verified": true,
+        })
+    };
+
+    let info: serde_json::Value = http
+        .get(format!("{base}/auth/info"))
+        .send()
+        .await
+        .unwrap()
+        .json_value()
+        .await;
+    assert_eq!(info["oidc"], true);
+
+    // Starting a sign-in sends the browser to the provider, with PKCE.
+    let begin = || async {
+        let response = http.get(format!("{base}/auth/login")).send().await.unwrap();
+        assert_eq!(response.status(), 302);
+        let to = response.headers()["location"].to_str().unwrap().to_string();
+        assert!(
+            to.starts_with(&format!("{}/authorize?", idp.issuer)),
+            "{to}"
+        );
+        let (cookie, line) = set_cookie(&response, "simp_login").unwrap();
+        assert!(
+            line.contains("HttpOnly") && line.contains("SameSite=Lax"),
+            "{line}"
+        );
+        (to, cookie)
+    };
+    let callback = |state: String, cookie: Option<String>| {
+        let mut request = http.get(format!("{base}/auth/callback?code=the-code&state={state}"));
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", format!("simp_login={cookie}"));
+        }
+        async move { request.send().await.unwrap() }
+    };
+
+    let (to, cookie) = begin().await;
+    assert_eq!(field(&to, "code_challenge_method").as_deref(), Some("S256"));
+    let state = field(&to, "state").unwrap();
+    *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "boss@example.com");
+
+    // Without the cookie of the browser that started it, the answer is refused, and
+    // the state is spent: the right browser cannot use it afterwards either.
+    let response = callback(state.clone(), None).await;
+    assert_eq!(response.status(), 400);
+    let response = callback(state.clone(), Some("someone-else".into())).await;
+    assert_eq!(response.status(), 403);
+    assert!(set_cookie(&response, "simp_session").is_none());
+    let response = callback(state, Some(cookie)).await;
+    assert_eq!(response.status(), 403);
+
+    // A whole sign-in.
+    let (to, cookie) = begin().await;
+    let state = field(&to, "state").unwrap();
+    *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "boss@example.com");
+    let response = callback(state.clone(), Some(cookie.clone())).await;
+    assert_eq!(response.status(), 302, "{}", simp.logs());
+    assert_eq!(response.headers()["location"], "/");
+    let (session, line) = set_cookie(&response, "simp_session").unwrap();
+    assert!(
+        line.contains("HttpOnly") && line.contains("SameSite=Strict"),
+        "{line}"
+    );
+
+    // The code was exchanged with the verifier that matches the challenge sent.
+    let form = idp.forms.lock().unwrap().last().unwrap().clone();
+    assert_eq!(field(&form, "code").as_deref(), Some("the-code"));
+    let verifier = field(&form, "code_verifier").unwrap();
+    let digest = Secret::new(verifier.into_bytes()).sha256();
+    assert_eq!(
+        field(&to, "code_challenge").unwrap(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+    );
+
+    // The answer cannot be replayed.
+    assert_eq!(callback(state, Some(cookie)).await.status(), 403);
+
+    // The session is the person's, and a change needs its CSRF token.
+    let with = |request: reqwest::RequestBuilder| {
+        request.header("cookie", format!("simp_session={session}"))
+    };
+    let who: serde_json::Value = with(http.get(format!("{base}/api/v1/session")))
+        .send()
+        .await
+        .unwrap()
+        .json_value()
+        .await;
+    assert_eq!(who["actor"], "user:boss@example.com");
+    assert_eq!(who["via"], "oidc");
+    let csrf = who["csrf"].as_str().unwrap().to_string();
+
+    let create = || with(http.post(format!("{base}/api/v1/agents"))).body(r#"{"name":"bot"}"#);
+    assert_eq!(create().send().await.unwrap().status(), 403);
+    assert_eq!(
+        create()
+            .header("x-csrf-token", "wrong")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let response = create().header("x-csrf-token", &csrf).send().await.unwrap();
+    assert_eq!(response.status(), 201);
+    let audit = with(http.get(format!("{base}/api/v1/audit")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(audit.contains("user:boss@example.com"), "{audit}");
+
+    // Someone the provider knows, but who is not an administrator, gets nothing.
+    let (to, cookie) = begin().await;
+    *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "guest@example.com");
+    let response = callback(field(&to, "state").unwrap(), Some(cookie)).await;
+    assert_eq!(response.status(), 403);
+    assert!(set_cookie(&response, "simp_session").is_none());
+
+    // A token made for an earlier sign-in does not answer a later one.
+    let (to, cookie) = begin().await;
+    *idp.claims.lock().unwrap() = claims("an-old-nonce", "boss@example.com");
+    let response = callback(field(&to, "state").unwrap(), Some(cookie)).await;
+    assert_eq!(response.status(), 403);
+
+    // Signing out needs the CSRF token too, and ends the session.
+    let logout = || with(http.post(format!("{base}/auth/logout")));
+    assert_eq!(logout().send().await.unwrap().status(), 403);
+    assert_eq!(
+        logout()
+            .header("x-csrf-token", &csrf)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        with(http.get(format!("{base}/api/v1/session")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let logs = simp.logs();
+    for secret in [session.as_str(), csrf.as_str(), "the-code"] {
+        assert!(!logs.contains(secret), "a credential reached the log");
+    }
+}
+
+fn jiff_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+/// reqwest here is built without its JSON feature.
+trait JsonValue {
+    async fn json_value(self) -> serde_json::Value;
+}
+
+impl JsonValue for reqwest::Response {
+    async fn json_value(self) -> serde_json::Value {
+        serde_json::from_str(&self.text().await.unwrap()).unwrap()
+    }
 }

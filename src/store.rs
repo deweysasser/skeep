@@ -15,11 +15,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow, bail};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::hkdf;
+use http::Method;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::config::{RawAgent, RawBinding, RawRule, RawSecret, build_policy};
+use crate::config::{RawAgent, RawBinding, RawRule, RawSecret, build_policy, parse_grant};
 use crate::policy::Policy;
 use crate::secret::{Secret, TokenHash, generate_token};
 
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS agent (
 CREATE TABLE IF NOT EXISTS grant_ (
     agent  TEXT NOT NULL REFERENCES agent(name) ON DELETE CASCADE,
     secret TEXT NOT NULL REFERENCES secret(name) ON DELETE CASCADE,
+    access TEXT NOT NULL DEFAULT '*',
     PRIMARY KEY (agent, secret)
 );
 CREATE TABLE IF NOT EXISTS rule (
@@ -157,6 +159,13 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
+        // A store made before a grant could name methods: every grant in it was for all.
+        let has_access = db
+            .prepare("SELECT 1 FROM pragma_table_info('grant_') WHERE name = 'access'")?
+            .exists([])?;
+        if !has_access {
+            db.execute_batch("ALTER TABLE grant_ ADD COLUMN access TEXT NOT NULL DEFAULT '*'")?;
+        }
         let mut store = Self {
             db,
             key,
@@ -411,10 +420,34 @@ impl Store {
     /// See [`Error`].
     pub fn delete_agent(&mut self, actor: &str, name: &str) -> Result<Policy, Error> {
         let ((), policy) = self.change(actor, "delete agent", name, "", |tx, _| {
-            match tx.execute("DELETE FROM agent WHERE name = ?1", params![name])? {
-                0 => Err(Error::NotFound(format!("agent {name:?}"))),
-                _ => Ok(()),
+            if tx.execute("DELETE FROM agent WHERE name = ?1", params![name])? == 0 {
+                return Err(Error::NotFound(format!("agent {name:?}")));
             }
+            // A rule that names the agent must not stop the agent being deleted. The
+            // name comes out of the rule; a rule left naming no one is deleted, for
+            // a rule with no agents would mean every agent.
+            let rules: Vec<(i64, String)> = tx
+                .prepare("SELECT id, spec FROM rule")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (id, spec) in rules {
+                let mut rule: RawRule = serde_json::from_str(&spec)
+                    .map_err(|_| Error::Internal(anyhow!("rule {id} in the store is not valid")))?;
+                let Some(agents) = rule.agents.as_mut() else {
+                    continue;
+                };
+                let before = agents.len();
+                agents.retain(|a| a != name);
+                if agents.is_empty() {
+                    tx.execute("DELETE FROM rule WHERE id = ?1", params![id])?;
+                } else if agents.len() != before {
+                    tx.execute(
+                        "UPDATE rule SET spec = ?1 WHERE id = ?2",
+                        params![to_json(&rule)?, id],
+                    )?;
+                }
+            }
+            Ok(())
         })?;
         Ok(policy)
     }
@@ -493,11 +526,7 @@ impl Store {
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
         for (name, created, all_access) in rows {
-            let secrets = strings(
-                &self.db,
-                "SELECT secret FROM grant_ WHERE agent = ?1 ORDER BY secret",
-                &name,
-            )?;
+            let secrets = strings(&self.db, GRANTS, &name)?;
             out.push(AgentView {
                 name,
                 created,
@@ -533,12 +562,13 @@ impl Store {
     /// # Errors
     ///
     /// Fails when the store cannot be read.
-    pub fn audit(&self, limit: u32) -> anyhow::Result<Vec<AuditView>> {
+    pub fn audit(&self, limit: u32, before: Option<i64>) -> anyhow::Result<Vec<AuditView>> {
         let mut query = self.db.prepare(
-            "SELECT id, time, actor, action, target, detail FROM audit ORDER BY id DESC LIMIT ?1",
+            "SELECT id, time, actor, action, target, detail FROM audit \
+             WHERE id < ?2 ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = query
-            .query_map(params![limit], |r| {
+            .query_map(params![limit, before.unwrap_or(i64::MAX)], |r| {
                 Ok(AuditView {
                     id: r.get(0)?,
                     time: r.get(1)?,
@@ -566,13 +596,20 @@ fn grant_detail(all_access: Option<bool>, secrets: Option<&[String]>) -> String 
 
 fn set_grants(tx: &Transaction<'_>, agent: &str, secrets: &[String]) -> Result<(), Error> {
     tx.execute("DELETE FROM grant_ WHERE agent = ?1", params![agent])?;
-    for secret in secrets {
+    for grant in secrets {
+        let (secret, methods) = parse_grant(grant).map_err(|e| Error::Invalid(format!("{e:#}")))?;
         if !exists(tx, "secret", secret)? {
             return Err(Error::Invalid(format!("secret {secret:?} is not defined")));
         }
+        // Kept as the methods themselves, so that what `read` stands for can change
+        // without changing what was granted.
+        let access = methods.map_or_else(
+            || "*".to_string(),
+            |m| m.iter().map(Method::as_str).collect::<Vec<_>>().join(","),
+        );
         let added = tx.execute(
-            "INSERT OR IGNORE INTO grant_ (agent, secret) VALUES (?1, ?2)",
-            params![agent, secret],
+            "INSERT OR IGNORE INTO grant_ (agent, secret, access) VALUES (?1, ?2, ?3)",
+            params![agent, secret, access],
         )?;
         if added == 0 {
             return Err(Error::Invalid(format!("secret {secret:?} is listed twice")));
@@ -600,6 +637,10 @@ fn pairs(db: &Connection, sql: &str) -> anyhow::Result<Vec<(String, String)>> {
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
+
+/// An agent's grants as they are written: `name`, or `name:` and the methods.
+const GRANTS: &str = "SELECT CASE access WHEN '*' THEN secret ELSE secret || ':' || access END \
+                      FROM grant_ WHERE agent = ?1 ORDER BY secret";
 
 fn strings(db: &Connection, sql: &str, arg: &str) -> anyhow::Result<Vec<String>> {
     let mut query = db.prepare(sql)?;
@@ -655,11 +696,7 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (name, token_sha256, all_access) in rows {
-            let secrets = strings(
-                db,
-                "SELECT secret FROM grant_ WHERE agent = ?1 ORDER BY secret",
-                &name,
-            )?;
+            let secrets = strings(db, GRANTS, &name)?;
             agents.push(RawAgent {
                 name,
                 token_sha256,
@@ -842,7 +879,7 @@ mod tests {
         let agent = policy
             .authenticate("bot", &token)
             .expect("the token still works");
-        assert_eq!(agent.secrets[0].value.expose(), b"CANARY-value");
+        assert_eq!(agent.secrets[0].secret.value.expose(), b"CANARY-value");
 
         for file in std::fs::read_dir(&dir).unwrap() {
             let bytes = std::fs::read(file.unwrap().path()).unwrap();
@@ -881,6 +918,90 @@ mod tests {
             .unwrap();
         let error = format!("{:#}", store.policy().unwrap_err());
         assert!(error.contains("\"b\" does not open"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_named_in_a_rule_can_be_deleted() {
+        let dir = temp("rule-agent");
+        let mut store = Store::open(&dir).unwrap();
+        store.create_agent("t", "bot", false, &[]).unwrap();
+        store.create_agent("t", "other", false, &[]).unwrap();
+        let rule = |agents: &[&str]| RawRule {
+            action: crate::config::RawAction::Allow,
+            host: Some("a.com".into()),
+            cidr: None,
+            ports: None,
+            agents: Some(agents.iter().map(|a| (*a).to_string()).collect()),
+        };
+        store.add_rule("t", &rule(&["bot"])).unwrap();
+        store.add_rule("t", &rule(&["bot", "other"])).unwrap();
+
+        store.delete_agent("t", "bot").unwrap();
+        // The rule that named only the deleted agent is gone, not widened to all.
+        let rules = store.rules().unwrap();
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].rule.agents, Some(vec!["other".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grant_keeps_its_methods_and_an_old_store_reads_as_every_method() {
+        let dir = temp("grant-methods");
+        let mut store = Store::open(&dir).unwrap();
+        store
+            .put_secret("t", "key", Some(&secret("v")), Some(&[binding("a.com")]))
+            .unwrap();
+        let (token, policy) = store
+            .create_agent("t", "bot", false, &["key:read,purge".into()])
+            .unwrap();
+        let kept = ["key:GET,HEAD,OPTIONS,PURGE"];
+        assert_eq!(store.agents().unwrap()[0].secrets, kept);
+        let bot = policy.authenticate("bot", &token).unwrap();
+        assert_eq!(bot.secrets[0].methods.as_ref().unwrap().len(), 4);
+
+        for bad in ["key:", "key:G T", "key:trace", "key:read,"] {
+            let refused = store.update_agent("t", "bot", None, Some(&[bad.into()]));
+            assert!(
+                matches!(refused, Err(Error::Invalid(_))),
+                "{bad}: {refused:?}"
+            );
+        }
+        assert_eq!(store.agents().unwrap()[0].secrets, kept);
+
+        store
+            .update_agent("t", "bot", None, Some(&["key:write,*".into()]))
+            .unwrap();
+        assert_eq!(store.agents().unwrap()[0].secrets, ["key"]);
+
+        // A store from before a grant could name methods: the column is added.
+        drop(store);
+        let db = Connection::open(dir.join(DATABASE)).unwrap();
+        db.execute_batch("ALTER TABLE grant_ DROP COLUMN access")
+            .unwrap();
+        drop(db);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.agents().unwrap()[0].secrets, ["key"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_audit_log_is_read_in_pages() {
+        let dir = temp("audit-pages");
+        let mut store = Store::open(&dir).unwrap();
+        for n in 0..5 {
+            store
+                .create_agent("t", &format!("a{n}"), false, &[])
+                .unwrap();
+        }
+        let first = store.audit(2, None).unwrap();
+        let rest = store.audit(100, Some(first[1].id)).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first.len() + rest.len(),
+            store.audit(100, None).unwrap().len()
+        );
+        assert!(rest.iter().all(|r| r.id < first[1].id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -929,12 +1050,16 @@ mod tests {
             agents: Some(vec!["bot".into()]),
         };
         store.add_rule("t", &rule).unwrap();
-        // The rule names the agent, so the agent cannot go while the rule stays.
+        // A rule must name agents that exist.
+        let ghost = RawRule {
+            agents: Some(vec!["ghost".into()]),
+            ..rule
+        };
         assert!(matches!(
-            store.delete_agent("t", "bot"),
+            store.add_rule("t", &ghost),
             Err(Error::Invalid(_))
         ));
-        assert_eq!(store.agents().unwrap().len(), 1);
+        assert_eq!(store.rules().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -955,7 +1080,7 @@ mod tests {
             .unwrap();
         store.delete_secret("t", "key").unwrap();
         assert_eq!(store.agents().unwrap()[0].secrets, Vec::<String>::new());
-        let audit = serde_json::to_string(&store.audit(100).unwrap()).unwrap();
+        let audit = serde_json::to_string(&store.audit(100, None).unwrap()).unwrap();
         assert!(
             audit.contains("put secret") && !audit.contains("CANARY"),
             "{audit}"

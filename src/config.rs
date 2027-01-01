@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::net::{Cidr, HostPattern};
-use crate::policy::{Action, Agent, Binding, Policy, Rule, SecretDef, Target};
+use crate::policy::{Action, Agent, Binding, Grant, Policy, Rule, SecretDef, Target};
 use crate::secret::{Secret, TokenHash};
 
 /// Where the secret goes in a `format` string.
@@ -62,6 +62,8 @@ pub struct StoreConfig {
     pub dir: PathBuf,
     /// Address of the management API and UI.
     pub listen: SocketAddr,
+    /// How people sign in to the UI. Without it, only an API token gets in.
+    pub oidc: Option<crate::oidc::Settings>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +77,7 @@ struct RawConfig {
     upstream: RawUpstream,
     store: Option<RawStore>,
     manage: Option<RawManage>,
+    oidc: Option<RawOidc>,
     #[serde(default, rename = "secret")]
     secrets: Vec<RawSecret>,
     #[serde(default, rename = "agent")]
@@ -127,10 +130,85 @@ struct RawManage {
     listen: SocketAddr,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOidc {
+    issuer: String,
+    client_id: String,
+    client_secret_file: Option<PathBuf>,
+    public_url: String,
+    #[serde(default)]
+    admins: Vec<String>,
+    admin_group: Option<String>,
+}
+
+impl RawOidc {
+    fn settings(self, base: &Path) -> anyhow::Result<crate::oidc::Settings> {
+        // Tokens and session cookies cross these connections.
+        let safe = |url: &str| url.starts_with("https://") || crate::oidc::is_local(url);
+        if !safe(&self.issuer) {
+            bail!("oidc.issuer must be an https address");
+        }
+        if !safe(&self.public_url) {
+            bail!("oidc.public_url must be an https address (plain http only for this machine)");
+        }
+        if self.client_id.is_empty() {
+            bail!("oidc.client_id is empty");
+        }
+        if self.admins.is_empty() && self.admin_group.is_none() {
+            bail!("[oidc] names no administrator: set admins or admin_group");
+        }
+        let client_secret = self
+            .client_secret_file
+            .map(|file| {
+                let path = base.join(file);
+                warn_if_exposed(&path);
+                let text = Zeroizing::new(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("cannot read {}", path.display()))?,
+                );
+                let text = text.trim();
+                if text.is_empty() {
+                    bail!("{} is empty", path.display());
+                }
+                Ok(Secret::new(text.as_bytes().to_vec()))
+            })
+            .transpose()?;
+        Ok(crate::oidc::Settings {
+            issuer: self.issuer,
+            client_id: self.client_id,
+            client_secret,
+            public_url: self.public_url.trim_end_matches('/').to_string(),
+            admins: self.admins,
+            admin_group: self.admin_group,
+        })
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct RawUpstream {
     extra_ca: Vec<PathBuf>,
+}
+
+/// A parse error's message with any value from the file taken out.
+///
+/// When a value has the wrong type or is not one of the words allowed, the parser
+/// names the value it found. That value can be a secret written without its quotes.
+fn without_values(message: &str) -> String {
+    for (start, say) in [
+        ("invalid type: ", "the wrong type of value"),
+        ("invalid value: ", "a value that is not allowed"),
+        ("unknown variant ", "a value that is not allowed"),
+    ] {
+        if message.starts_with(start) {
+            return match message.rfind(", expected ") {
+                Some(at) => format!("{say}{}", &message[at..]),
+                None => say.to_string(),
+            };
+        }
+    }
+    message.to_string()
 }
 
 /// A secret as written: in the file, or by the store from its own records.
@@ -242,9 +320,10 @@ impl Config {
             let at = e
                 .span()
                 .map(|span| text[..span.start.min(text.len())].lines().count().max(1));
+            let message = without_values(e.message());
             match at {
-                Some(line) => anyhow!("line {line}: {}", e.message()),
-                None => anyhow!("{}", e.message()),
+                Some(line) => anyhow!("line {line}: {message}"),
+                None => anyhow!("{message}"),
             }
         })?;
 
@@ -252,6 +331,9 @@ impl Config {
             bail!("proxy.max_connections must be at least 1");
         }
 
+        if raw.oidc.is_some() && raw.store.is_none() {
+            bail!("[oidc] needs [store]: it is how people sign in to manage what is stored");
+        }
         let store = match (raw.store, raw.manage) {
             (Some(store), manage) => {
                 if !(raw.secrets.is_empty() && raw.agents.is_empty() && raw.rules.is_empty()) {
@@ -263,6 +345,7 @@ impl Config {
                 Some(StoreConfig {
                     dir: base.join(store.dir),
                     listen: manage.map_or(SocketAddr::from(([127, 0, 0, 1], 3129)), |m| m.listen),
+                    oidc: raw.oidc.map(|o| o.settings(base)).transpose()?,
                 })
             }
             (None, Some(_)) => bail!("[manage] needs [store]: the API manages what is stored"),
@@ -382,19 +465,9 @@ fn load_binding(raw: RawBinding) -> anyhow::Result<Binding> {
     }
     let methods = raw
         .methods
-        .map(|methods| {
-            methods
-                .iter()
-                .map(|m| {
-                    Method::from_bytes(m.to_ascii_uppercase().as_bytes())
-                        .map_err(|_| anyhow!("{m:?} is not an HTTP method"))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()
-        })
-        .transpose()?;
-    if methods.as_ref().is_some_and(|m| m.contains(&Method::TRACE)) {
-        bail!("TRACE cannot carry a secret: the server would send it back");
-    }
+        .map(|methods| parse_methods(&methods))
+        .transpose()?
+        .flatten();
     let header = HeaderName::from_bytes(raw.header.as_bytes())
         .map_err(|_| anyhow!("{:?} is not a header name", raw.header))?;
     if RESERVED_HEADERS.contains(&header.as_str()) {
@@ -420,18 +493,83 @@ fn load_binding(raw: RawBinding) -> anyhow::Result<Binding> {
     })
 }
 
+/// Reads a set of methods as it is written. `read` stands for `GET`, `HEAD` and
+/// `OPTIONS`; `write` for those and `POST`, `PUT`, `PATCH` and `DELETE`; `*` for every
+/// method, which is `None`. The set is everything the words name together.
+///
+/// # Errors
+/// Fails on an empty set, on a word that is not a method, and on `TRACE`.
+pub fn parse_methods<S: AsRef<str>>(words: &[S]) -> anyhow::Result<Option<Vec<Method>>> {
+    const READ: [Method; 3] = [Method::GET, Method::HEAD, Method::OPTIONS];
+    const WRITE: [Method; 4] = [Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+    let mut every = false;
+    let mut set: Vec<Method> = Vec::new();
+    for word in words {
+        let word = word.as_ref().trim();
+        let named: Vec<Method> = match word.to_ascii_lowercase().as_str() {
+            "*" => {
+                every = true;
+                continue;
+            }
+            "read" => READ.to_vec(),
+            "write" => READ.into_iter().chain(WRITE).collect(),
+            "" => bail!("a method is left empty"),
+            _ => vec![
+                Method::from_bytes(word.to_ascii_uppercase().as_bytes())
+                    .map_err(|_| anyhow!("{word:?} is not an HTTP method"))?,
+            ],
+        };
+        for method in named {
+            if !set.contains(&method) {
+                set.push(method);
+            }
+        }
+    }
+    if set.contains(&Method::TRACE) {
+        bail!("TRACE cannot carry a secret: the server would send it back");
+    }
+    if every {
+        return Ok(None);
+    }
+    if set.is_empty() {
+        bail!("no method is named; leave the methods out to mean every method");
+    }
+    Ok(Some(set))
+}
+
+/// Reads a grant as it is written: `name` for every method, or `name:` and a set of
+/// methods with commas between, such as `name:read` or `name:read,POST`.
+///
+/// # Errors
+/// As [`parse_methods`].
+pub fn parse_grant(grant: &str) -> anyhow::Result<(&str, Option<Vec<Method>>)> {
+    let Some((name, methods)) = grant.split_once(':') else {
+        return Ok((grant, None));
+    };
+    let words: Vec<&str> = methods.split(',').collect();
+    let methods = parse_methods(&words).with_context(|| format!("the grant of {name:?}"))?;
+    Ok((name, methods))
+}
+
 fn load_agent(raw: RawAgent, secrets: &HashMap<String, Arc<SecretDef>>) -> anyhow::Result<Agent> {
     check_name(&raw.name)?;
     let token = TokenHash::from_hex(&raw.token_sha256).map_err(|e| anyhow!("token_sha256: {e}"))?;
     let mut granted = Vec::new();
-    for name in &raw.secrets {
+    for grant in &raw.secrets {
+        let (name, methods) = parse_grant(grant)?;
         let secret = secrets
             .get(name)
             .ok_or_else(|| anyhow!("grants secret {name:?}, which is not defined"))?;
-        if granted.iter().any(|s| Arc::ptr_eq(s, secret)) {
+        if granted
+            .iter()
+            .any(|g: &Grant| Arc::ptr_eq(&g.secret, secret))
+        {
             bail!("grants secret {name:?} twice");
         }
-        granted.push(secret.clone());
+        granted.push(Grant {
+            secret: secret.clone(),
+            methods,
+        });
     }
     Ok(Agent {
         name: raw.name,
@@ -478,16 +616,28 @@ fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
 
 /// Names of agents and secrets appear in logs and in `Proxy-Authorization`, where the
 /// colon separates name from token.
-fn check_name(name: &str) -> anyhow::Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
+///
+/// A name also goes into an API path, so it cannot be one a URL gives a meaning to
+/// (`.` and `..`): it starts with a letter or a digit.
+///
+/// # Errors
+///
+/// Returns the rule a name must follow.
+pub fn check_name(name: &str) -> anyhow::Result<()> {
+    let ok = name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
     if ok {
         Ok(())
     } else {
-        bail!("a name is 1 to 64 letters, digits, \"-\", \"_\" or \".\"")
+        bail!(
+            "a name is 1 to 64 letters, digits, \"-\", \"_\" or \".\", and starts with a letter or digit"
+        )
     }
 }
 
@@ -678,7 +828,7 @@ mod tests {
             ),
             (
                 "[[rule]]\naction = \"maybe\"\nhost = \"a.com\"".into(),
-                "unknown variant",
+                "a value that is not allowed",
             ),
             (
                 "[[rule]]\naction = \"allow\"\ncidr = \"10.0.0.0/40\"".into(),
@@ -709,9 +859,19 @@ mod tests {
             "[[secret]]\nname = \"s\"\nvalue = \"CANARY-1\" oops",
             "[[secret]]\nname = \"s\"\nvalue = \"CANARY-1\"\nvalue = \"CANARY-1\"",
             "[[secret]]\nname = \"s\"\nvalue = [\"CANARY-1\"]",
+            // Written without quotes, a value is a number, a boolean or a date.
+            "[[secret]]\nname = \"s\"\nvalue = 8675309421",
+            "[[secret]]\nname = \"s\"\nvalue = 86753.09421",
+            "[[secret]]\nname = \"s\"\nvalue = true",
+            "[[secret]]\nname = \"s\"\nvalue = 1979-05-27T07:32:00Z",
+            "[[secret]]\nname = 8675309421",
+            "[[rule]]\naction = \"8675309421\"\nhost = \"a.com\"",
+            "[proxy]\nlisten = \"8675309421\"",
         ] {
             let got = error(text);
-            assert!(!got.contains("CANARY"), "{got}");
+            for leaked in ["CANARY", "8675309421", "86753", "true", "1979"] {
+                assert!(!got.contains(leaked), "{got}");
+            }
         }
     }
 

@@ -28,7 +28,22 @@ pub struct Agent {
     pub token: TokenHash,
     /// May reach any public address.
     pub all_access: bool,
-    pub secrets: Vec<Arc<SecretDef>>,
+    pub secrets: Vec<Grant>,
+}
+
+/// The use of one secret by one agent.
+#[derive(Debug)]
+pub struct Grant {
+    pub secret: Arc<SecretDef>,
+    /// The methods the agent may use it on; `None` is every method. A secret is
+    /// injected only where its binding and the grant both allow the method.
+    pub methods: Option<Vec<Method>>,
+}
+
+impl Grant {
+    fn allows(&self, method: &Method) -> bool {
+        self.methods.as_ref().is_none_or(|m| m.contains(method))
+    }
 }
 
 /// A secret and where it is injected.
@@ -188,6 +203,38 @@ impl Policy {
         }
         Decision::Deny("no secret or rule approves this endpoint".into())
     }
+
+    /// Whether any address could make `decide` approve this endpoint for this agent.
+    ///
+    /// Asked before a name is looked up. A lookup sends the name to whoever serves
+    /// its zone, so an agent that can reach nothing must not be able to cause one.
+    /// This can say yes where `decide` will say no; it never says no where `decide`
+    /// could say yes.
+    #[must_use]
+    pub fn could_allow(&self, agent: &Agent, host: &Host, port: u16) -> bool {
+        let concerns = |rule: &Rule| {
+            rule.ports.as_ref().is_none_or(|p| p.contains(&port))
+                && rule
+                    .agents
+                    .as_ref()
+                    .is_none_or(|a| a.iter().any(|n| n == &agent.name))
+        };
+        // A rule about addresses may match whatever the name resolves to.
+        let by_name = |rule: &Rule| match &rule.target {
+            Target::Host(HostPattern::Exact(Host::Ip(_))) | Target::Cidr(_) => None,
+            Target::Host(pattern) => Some(pattern.matches(host)),
+        };
+        let mut rules = self.rules.iter().filter(|r| concerns(r));
+        if rules
+            .clone()
+            .any(|r| r.action == Action::Deny && by_name(r) == Some(true))
+        {
+            return false;
+        }
+        agent.all_access
+            || agent.has_binding_for(host, port)
+            || rules.any(|r| r.action == Action::Allow && by_name(r) != Some(false))
+    }
 }
 
 impl Rule {
@@ -212,7 +259,7 @@ impl Agent {
     fn has_binding_for(&self, host: &Host, port: u16) -> bool {
         self.secrets
             .iter()
-            .flat_map(|s| &s.bindings)
+            .flat_map(|g| &g.secret.bindings)
             .any(|b| b.port == port && b.host.matches(host))
     }
 
@@ -227,7 +274,9 @@ impl Agent {
     ) -> Vec<Injection<'_>> {
         self.secrets
             .iter()
-            .flat_map(|secret| {
+            .filter(|grant| grant.allows(method))
+            .flat_map(|grant| {
+                let secret = &grant.secret;
                 secret
                     .bindings
                     .iter()
@@ -241,7 +290,12 @@ impl Agent {
         let all: Vec<(&SecretDef, &Binding)> = self
             .secrets
             .iter()
-            .flat_map(|s| s.bindings.iter().map(move |b| (s.as_ref(), b)))
+            .flat_map(|g| {
+                g.secret
+                    .bindings
+                    .iter()
+                    .map(move |b| (g.secret.as_ref(), b))
+            })
             .collect();
         for (i, (sa, a)) in all.iter().enumerate() {
             for (sb, b) in &all[i + 1..] {
@@ -366,8 +420,48 @@ mod tests {
             name: name.into(),
             token: TokenHash::of(&Secret::new(format!("token-{name}").into_bytes())),
             all_access,
-            secrets,
+            secrets: secrets
+                .into_iter()
+                .map(|secret| Grant {
+                    secret,
+                    methods: None,
+                })
+                .collect(),
         }
+    }
+
+    #[test]
+    fn a_secret_is_used_on_the_methods_the_binding_and_the_grant_both_allow() {
+        let host = Host::parse("api.example.com").unwrap();
+        let used = |bot: &Agent| -> Vec<Method> {
+            [Method::GET, Method::HEAD, Method::POST, Method::DELETE]
+                .into_iter()
+                .filter(|m| !bot.injections(&host, 443, m, "/").is_empty())
+                .collect()
+        };
+        let all = [Method::GET, Method::HEAD, Method::POST, Method::DELETE];
+
+        // Neither limits: every method.
+        let mut bot = agent(
+            "bot",
+            false,
+            vec![secret("s", "api.example.com", 443, None)],
+        );
+        assert_eq!(used(&bot), all);
+        // Only the grant limits.
+        bot.secrets[0].methods = Some(vec![Method::GET, Method::POST]);
+        assert_eq!(used(&bot), [Method::GET, Method::POST]);
+
+        // Both limit: what they share, and nothing when they share nothing.
+        let mut limited = secret("s", "api.example.com", 443, None);
+        Arc::get_mut(&mut limited).unwrap().bindings[0].methods =
+            Some(vec![Method::POST, Method::DELETE]);
+        let mut bot = agent("bot", false, vec![limited]);
+        assert_eq!(used(&bot), [Method::POST, Method::DELETE]);
+        bot.secrets[0].methods = Some(vec![Method::GET, Method::POST]);
+        assert_eq!(used(&bot), [Method::POST]);
+        bot.secrets[0].methods = Some(vec![Method::GET, Method::HEAD]);
+        assert_eq!(used(&bot), Vec::<Method>::new());
     }
 
     fn rule(action: Action, target: &str, ports: Option<Vec<u16>>) -> Rule {
@@ -410,6 +504,50 @@ mod tests {
         assert!(policy.authenticate("a", &token("")).is_none());
         assert!(policy.authenticate("nobody", &token("token-a")).is_none());
         assert!(policy.authenticate("", &token("")).is_none());
+    }
+
+    #[test]
+    fn a_name_is_looked_up_only_when_something_could_approve_it() {
+        let nothing = agent("nothing", false, vec![]);
+        let roamer = agent("roamer", true, vec![]);
+        let holder = agent(
+            "holder",
+            false,
+            vec![secret("s", "api.example.com", 443, None)],
+        );
+        let scoped = |action, target, agents: &[&str]| Rule {
+            agents: Some(agents.iter().map(|a| (*a).to_string()).collect()),
+            ..rule(action, target, Some(vec![443]))
+        };
+        let could = |rules: Vec<Rule>, a: &Agent, name: &str, port| {
+            Policy::new(vec![], rules)
+                .unwrap()
+                .could_allow(a, &host(name), port)
+        };
+
+        assert!(!could(vec![], &nothing, "leak.example.net", 443));
+        assert!(could(vec![], &roamer, "leak.example.net", 443));
+        assert!(could(vec![], &holder, "api.example.com", 443));
+        assert!(!could(vec![], &holder, "api.example.com", 8443));
+        assert!(!could(vec![], &holder, "other.example.com", 443));
+
+        // An allow rule by name counts for that name, port and agent only.
+        let by_name = || vec![scoped(Action::Allow, "*.example.net", &["nothing"])];
+        assert!(could(by_name(), &nothing, "a.example.net", 443));
+        assert!(!could(by_name(), &nothing, "a.example.net", 80));
+        assert!(!could(by_name(), &nothing, "a.example.org", 443));
+        assert!(!could(by_name(), &holder, "a.example.net", 443));
+
+        // A rule about addresses may match whatever the name resolves to.
+        let by_address = || vec![rule(Action::Allow, "10.0.0.0/8", None)];
+        assert!(could(by_address(), &nothing, "anything.example.net", 443));
+
+        // A deny by name settles it before any lookup; a deny by address cannot.
+        let denied = || vec![rule(Action::Deny, "*.example.net", None)];
+        assert!(!could(denied(), &roamer, "a.example.net", 443));
+        assert!(could(denied(), &roamer, "a.example.org", 443));
+        let denied_range = || vec![rule(Action::Deny, "10.0.0.0/8", None)];
+        assert!(could(denied_range(), &roamer, "a.example.net", 443));
     }
 
     #[test]
