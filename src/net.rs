@@ -283,11 +283,23 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
     ip
 }
 
-/// Whether `ip` is this machine or on its own link: loopback, unspecified or
-/// link-local, which is where cloud metadata services live.
+/// Metadata services that are not at a link-local address (Alibaba, and the IPv6
+/// ones of AWS and Google).
+const METADATA: [IpAddr; 3] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+];
+
+/// Whether `ip` is this machine, on its own link, or a cloud metadata service:
+/// loopback, unspecified, link-local, and the metadata addresses outside those.
 #[must_use]
 pub fn is_local(ip: IpAddr) -> bool {
-    match canonical(ip) {
+    let ip = canonical(ip);
+    if METADATA.contains(&ip) {
+        return true;
+    }
+    match ip {
         IpAddr::V4(v4) => v4.octets()[0] == 0 || v4.is_loopback() || v4.is_link_local(),
         IpAddr::V6(v6) => {
             v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
