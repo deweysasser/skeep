@@ -39,6 +39,26 @@ const RESERVED_HEADERS: &[&str] = &[
     "proxy-connection",
 ];
 
+/// Headers that ask a server to act on another method or path than the request's.
+///
+/// The proxy removes them from a request, and no binding may write one: a secret
+/// is limited to methods and paths, and with one of these a second secret bound to
+/// the same host would undo the limit of the first.
+pub const OVERRIDE_HEADERS: [&str; 5] = [
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-original-url",
+    "x-rewrite-url",
+];
+
+/// Whether a header is one of [`OVERRIDE_HEADERS`]. Some servers read `_` in a
+/// header name as `-`.
+#[must_use]
+pub fn is_override(name: &str) -> bool {
+    OVERRIDE_HEADERS.contains(&name.replace('_', "-").as_str())
+}
+
 /// A checked configuration.
 #[derive(Debug)]
 pub struct Config {
@@ -499,7 +519,7 @@ fn load_binding(raw: RawBinding) -> anyhow::Result<Binding> {
         .flatten();
     let header = HeaderName::from_bytes(raw.header.as_bytes())
         .map_err(|_| anyhow!("{:?} is not a header name", raw.header))?;
-    if RESERVED_HEADERS.contains(&header.as_str()) {
+    if RESERVED_HEADERS.contains(&header.as_str()) || is_override(header.as_str()) {
         bail!("header {header:?} cannot carry a secret");
     }
     let Some((prefix, suffix)) = raw.format.split_once(PLACEHOLDER) else {

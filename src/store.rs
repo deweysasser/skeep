@@ -102,7 +102,7 @@ const OWNER: &str = "TEXT REFERENCES user_(id) ON DELETE CASCADE";
 /// become one, so this bounds what strangers can add to the store.
 const MAX_WAITING: i64 = 256;
 /// Groups kept for one user, or one secret, and the longest name of one.
-const MAX_GROUPS: usize = 64;
+const MAX_GROUPS: usize = 256;
 const MAX_GROUP_BYTES: usize = 128;
 
 /// File names inside the store directory.
@@ -660,9 +660,9 @@ impl Store {
             }
             if let Some(groups) = &rule.groups {
                 who.admin_only("make a rule for groups")?;
-                if groups.is_empty() || groups.len() > 64 {
+                if groups.is_empty() || groups.len() > MAX_GROUPS {
                     return Err(Error::Invalid(
-                        "groups must name between 1 and 64 groups; leave it out".into(),
+                        "groups must name at least one group, and not too many".into(),
                     ));
                 }
                 if groups
@@ -688,9 +688,16 @@ impl Store {
                     own_agent(tx, who, agent)?;
                 }
             }
+            // A rule is its maker's only when it is about their own agents and
+            // nothing else. Any other is the system's, so that it does not go,
+            // a deny rule least of all, when the administrator who made it does.
+            let mut own = rule.users.is_none() && rule.groups.is_none() && rule.agents.is_some();
+            for agent in rule.agents.as_deref().unwrap_or_default() {
+                own &= matches!(owner_of(tx, "agent", agent)?, Some(Owner(o)) if o == who.user);
+            }
             tx.execute(
                 "INSERT INTO rule (spec, owner) VALUES (?1, ?2)",
-                params![detail, who.user],
+                params![detail, who.user.as_ref().filter(|_| own)],
             )?;
             Ok(tx.last_insert_rowid())
         })
@@ -938,6 +945,26 @@ impl Store {
                 "UPDATE grant_ SET by_admin = 0 WHERE agent = ?1",
                 params![name],
             )?;
+            if let Some(before) = &before {
+                // The rules its old owner made for it were theirs to make, not the
+                // new owner's; and the old owner knows its token, which would now
+                // use the new owner's secrets. It gets a token nobody has, and
+                // the new owner asks for one.
+                strip_from_rules(tx, name, Some(before))?;
+                let nobody = generate_token()?;
+                tx.execute(
+                    "UPDATE agent SET token_sha256 = ?2 WHERE name = ?1",
+                    params![name, TokenHash::of(&nobody).to_hex()],
+                )?;
+            }
+            if let Some(owner) = owner
+                && !may_rule(tx, owner)?
+            {
+                tx.execute(
+                    "UPDATE agent SET all_access = 2 WHERE name = ?1",
+                    params![name],
+                )?;
+            }
             Ok(())
         })?;
         Ok(policy)
@@ -1085,13 +1112,15 @@ impl Store {
         // Their groups are as the provider gave them this time. Sharing by group
         // follows them, so the agents' grants are checked again below.
         tx.execute("DELETE FROM user_group WHERE user = ?1", params![id])?;
-        for group in groups.iter().take(MAX_GROUPS) {
-            if !group.is_empty() && group.len() <= MAX_GROUP_BYTES {
-                tx.execute(
-                    "INSERT OR IGNORE INTO user_group (user, grp) VALUES (?1, ?2)",
-                    params![id, group],
-                )?;
-            }
+        // All of them or none: a group left out would be a deny rule not applied.
+        if groups.len() > MAX_GROUPS || groups.iter().any(|g| g.len() > MAX_GROUP_BYTES) {
+            anyhow::bail!("the sign-in carries more groups, or a longer group name, than is kept");
+        }
+        for group in groups.iter().filter(|g| !g.is_empty()) {
+            tx.execute(
+                "INSERT OR IGNORE INTO user_group (user, grp) VALUES (?1, ?2)",
+                params![id, group],
+            )?;
         }
         prune_grants(&tx).map_err(internal)?;
         let policy = load_policy(&tx, &self.key)?;
@@ -1181,6 +1210,15 @@ impl Store {
                  WHERE id = ?1",
                 params![id, admitted, rules],
             )?;
+            if rules == Some(false) {
+                // What they decided while they were allowed to goes with the
+                // permission: their rules, and their agents' own say on access.
+                tx.execute("DELETE FROM rule WHERE owner = ?1", params![id])?;
+                tx.execute(
+                    "UPDATE agent SET all_access = 2 WHERE owner = ?1",
+                    params![id],
+                )?;
+            }
             Ok(())
         })?;
         Ok(policy)
@@ -1344,8 +1382,12 @@ fn set_grants(
         // The mark stays only on a grant left exactly as the administrator made it.
         // One the owner has changed is the owner's, and goes when they stop
         // holding the secret.
-        let mut by_admin =
-            who.is_admin() || had.is_some_and(|(_, was, by_admin)| *by_admin && *was == access);
+        // One an administrator saves without changing stays whose it was, so that
+        // saving the list does not turn the owner's grants into grants that stay.
+        let mut by_admin = match had {
+            Some((_, was, by_admin)) if *was == access => *by_admin,
+            _ => who.is_admin(),
+        };
         if !holds(tx, who, secret)? {
             // A user grants what they hold. What an administrator granted to their
             // agent they may keep as it is, or leave out; anything else is, to
@@ -1374,12 +1416,29 @@ fn set_grants(
 /// Deletes an agent and takes it out of the rules that name it.
 fn remove_agent(tx: &Transaction<'_>, name: &str) -> Result<(), Error> {
     tx.execute("DELETE FROM agent WHERE name = ?1", params![name])?;
-    // A rule that names the agent must not stop the agent being deleted. The
-    // name comes out of the rule; a rule left naming no one is deleted, for
-    // a rule with no agents would mean every agent.
+    strip_from_rules(tx, name, None)
+}
+
+/// Whether a user may decide where their agents connect.
+fn may_rule(db: &Connection, user: &str) -> Result<bool, Error> {
+    Ok(db
+        .query_row(
+            "SELECT rules FROM user_ WHERE id = ?1",
+            params![user],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Takes an agent's name out of the rules, or out of those `maker` made.
+///
+/// A rule that names the agent must not stop the agent being deleted. A rule left
+/// naming no one is deleted, for a rule with no agents would mean every agent.
+fn strip_from_rules(tx: &Transaction<'_>, name: &str, maker: Option<&str>) -> Result<(), Error> {
     let rules: Vec<(i64, String)> = tx
-        .prepare("SELECT id, spec FROM rule")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .prepare("SELECT id, spec FROM rule WHERE ?1 IS NULL OR owner = ?1")?
+        .query_map(params![maker], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (id, spec) in rules {
         let mut rule: RawRule = serde_json::from_str(&spec)
@@ -1614,13 +1673,17 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
                         &user,
                     )?);
                 }
+                // Someone who is no longer admitted gains nothing from a group, and
+                // is still bound by what is denied to it.
+                let members = if rule.action == crate::config::RawAction::Deny {
+                    "SELECT a.name FROM agent a JOIN user_group g ON g.user = a.owner \
+                     WHERE g.grp = ?1"
+                } else {
+                    "SELECT a.name FROM agent a JOIN user_group g ON g.user = a.owner \
+                     JOIN user_ u ON u.id = a.owner WHERE g.grp = ?1 AND u.admitted = 1"
+                };
                 for group in rule.groups.take().unwrap_or_default() {
-                    found.extend(strings(
-                        db,
-                        "SELECT a.name FROM agent a JOIN user_group g ON g.user = a.owner \
-                         JOIN user_ u ON u.id = a.owner WHERE g.grp = ?1 AND u.admitted = 1",
-                        &group,
-                    )?);
+                    found.extend(strings(db, members, &group)?);
                 }
                 for agent in found {
                     if !named.contains(&agent) {
@@ -2354,6 +2417,169 @@ mod tests {
         // And it goes with her.
         store.delete_user(&sys(), "ann").unwrap();
         assert!(store.rules(&sys()).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_user_was_allowed_ends_when_the_allowance_does() {
+        let (dir, mut store, ann, bob) = peopled("users-revocation");
+        let admin = Who::user("user:root", "root", true);
+        store
+            .sign_in("root", "root@example.com", true, &[])
+            .unwrap();
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let host = crate::net::Host::parse("nas.lan").unwrap();
+        let reaches = |policy: &Policy, bot: &str| {
+            let agent = policy.agent(bot).unwrap();
+            !matches!(
+                policy.decide(&agent, &host, lan, 443),
+                crate::policy::Decision::Deny(_)
+            )
+        };
+        let rule = |action, agents: Option<&[&str]>, groups: Option<&[&str]>| RawRule {
+            action,
+            host: None,
+            cidr: Some("10.0.0.5/32".into()),
+            ports: None,
+            agents: agents.map(|a| a.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: groups.map(|g| g.iter().map(|g| (*g).to_string()).collect()),
+        };
+        let allow = RawAction::Allow;
+
+        // No binding writes a header that changes the method a server acts on.
+        let mut sly = binding("sys.com");
+        sly.header = "X_HTTP_Method-Override".into();
+        assert!(
+            store
+                .put_secret(&ann, "sly", Some(&secret("v")), Some(&[sly]))
+                .is_err()
+        );
+
+        // A user's rules and their agents' own say on access go with the permission.
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store
+            .add_rule(&ann, &rule(allow, Some(&["ann-bot"]), None))
+            .unwrap();
+        let policy = store
+            .update_agent(&ann, "ann-bot", Some(Access::Yes), None)
+            .unwrap();
+        assert!(reaches(&policy, "ann-bot"));
+        let policy = store.update_user(&sys(), "ann", None, Some(false)).unwrap();
+        assert!(!reaches(&policy, "ann-bot"));
+        assert!(!policy.agent("ann-bot").unwrap().all_access);
+        assert!(store.rules(&sys()).unwrap().is_empty());
+
+        // An agent given away leaves its old owner's rules, and its old token.
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store
+            .add_rule(&ann, &rule(allow, Some(&["ann-bot"]), None))
+            .unwrap();
+        let policy = store
+            .update_agent(&ann, "ann-bot", Some(Access::Yes), None)
+            .unwrap();
+        let token = policy.agent("ann-bot").unwrap().token.to_hex();
+        let policy = store
+            .set_agent_owner(&sys(), "ann-bot", Some("bob"))
+            .unwrap();
+        let moved = policy.agent("ann-bot").unwrap();
+        assert!(!reaches(&policy, "ann-bot") && !moved.all_access);
+        assert_ne!(moved.token.to_hex(), token);
+        assert!(store.rules(&sys()).unwrap().is_empty());
+
+        // A grant the owner made is still the owner's after an administrator saves the list.
+        store
+            .share_secret(&sys(), "sys-key", None, Some(&["bob".into()]), None)
+            .unwrap();
+        store
+            .update_agent(&bob, "bob-bot", None, Some(&["sys-key".into()]))
+            .unwrap();
+        store
+            .update_agent(&admin, "bob-bot", None, Some(&["sys-key".into()]))
+            .unwrap();
+        let policy = store
+            .share_secret(&sys(), "sys-key", None, Some(&[]), None)
+            .unwrap();
+        assert!(policy.agent("bob-bot").unwrap().secrets.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_for_others_outlast_their_maker_and_deny_rules_bind_everyone() {
+        let (dir, mut store, _ann, _bob) = peopled("users-rule-owners");
+        let admin = Who::user("user:root", "root", true);
+        store
+            .sign_in("root", "root@example.com", true, &[])
+            .unwrap();
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let host = crate::net::Host::parse("nas.lan").unwrap();
+        let reaches = |policy: &Policy, bot: &str| {
+            let agent = policy.agent(bot).unwrap();
+            !matches!(
+                policy.decide(&agent, &host, lan, 443),
+                crate::policy::Decision::Deny(_)
+            )
+        };
+        let rule = |action, agents: Option<&[&str]>, groups: Option<&[&str]>| RawRule {
+            action,
+            host: None,
+            cidr: Some("10.0.0.5/32".into()),
+            ports: None,
+            agents: agents.map(|a| a.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: groups.map(|g| g.iter().map(|g| (*g).to_string()).collect()),
+        };
+        let (allow, deny) = (crate::config::RawAction::Allow, RawAction::Deny);
+
+        // An administrator's rule about others is the system's, and outlives them.
+        // Their rule about their own agent is theirs.
+        store
+            .create_agent(&admin, "root-bot", Access::Default, &[])
+            .unwrap();
+        store.add_rule(&admin, &rule(deny, None, None)).unwrap();
+        store
+            .add_rule(&admin, &rule(deny, Some(&["bob-bot"]), None))
+            .unwrap();
+        store
+            .add_rule(&admin, &rule(allow, Some(&["root-bot"]), None))
+            .unwrap();
+        let owners: Vec<_> = store
+            .rules(&sys())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.owner)
+            .collect();
+        assert_eq!(owners, [None, None, Some("root".to_string())]);
+        store.delete_user(&sys(), "root").unwrap();
+        assert_eq!(store.rules(&sys()).unwrap().len(), 2);
+        for r in store.rules(&sys()).unwrap() {
+            store.delete_rule(&sys(), r.id).unwrap();
+        }
+
+        // What is denied to a group binds its members who are shut out; what is
+        // allowed to it does not reach them.
+        store
+            .sign_in("bob", "bob", false, &["staff".into()])
+            .unwrap();
+        let (id, policy) = store
+            .add_rule(&sys(), &rule(allow, None, Some(&["staff"])))
+            .unwrap();
+        assert!(reaches(&policy, "bob-bot"));
+        let policy = store.update_user(&sys(), "bob", Some(false), None).unwrap();
+        assert!(!reaches(&policy, "bob-bot"));
+        store.delete_rule(&sys(), id).unwrap();
+        store
+            .add_rule(&sys(), &rule(allow, Some(&["bob-bot"]), None))
+            .unwrap();
+        let (_, policy) = store
+            .add_rule(&sys(), &rule(deny, None, Some(&["staff"])))
+            .unwrap();
+        assert!(!reaches(&policy, "bob-bot"));
+
+        // A sign-in with more groups than are kept is refused, not cut short.
+        let many: Vec<String> = (0..=MAX_GROUPS).map(|n| format!("g{n}")).collect();
+        assert!(store.sign_in("ann", "ann", false, &many).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

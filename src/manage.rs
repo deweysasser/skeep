@@ -672,6 +672,8 @@ impl Manage {
             }),
             ("PUT", ["agents", name, "owner"]) => parse::<SetOwner>(body).and_then(|input| {
                 let policy = store.set_agent_owner(who, name, input.owner.as_deref())?;
+                // What it did under one owner is not shown to the next.
+                self.shared.forget(|agent| agent == *name);
                 Ok(self.apply(policy, &json!({ "name": name })))
             }),
             ("POST", ["agents", name, "token"]) => store

@@ -112,12 +112,22 @@ impl Shared {
     /// Replaces the policy. Every decision made after this returns uses the new one,
     /// including the next request on a tunnel that is already open.
     pub fn set_policy(&self, policy: Policy) {
+        // What a deleted agent did is not shown to whoever takes its name next.
+        self.forget(|agent| policy.agent(agent).is_none());
         *self
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
         // After the policy is in place, so that whoever wakes sees the new one.
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Drops the recorded activity of the agents `gone` says yes to.
+    pub fn forget(&self, gone: impl Fn(&str) -> bool) {
+        self.activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|event| !gone(&event.agent));
     }
 
     /// How many times the policy has changed.
@@ -1152,17 +1162,9 @@ fn judge(tunnel: &Tunnel) -> Result<Arc<Agent>, String> {
 /// A binding can be limited to some methods and paths, and the request was judged
 /// by the ones it really has.
 fn drop_overrides(headers: &mut HeaderMap) {
-    const OVERRIDES: [&str; 5] = [
-        "x-http-method-override",
-        "x-http-method",
-        "x-method-override",
-        "x-original-url",
-        "x-rewrite-url",
-    ];
-    // Some servers read `_` in a header name as `-`.
     let found: Vec<HeaderName> = headers
         .keys()
-        .filter(|name| OVERRIDES.contains(&name.as_str().replace('_', "-").as_str()))
+        .filter(|name| crate::config::is_override(name.as_str()))
         .cloned()
         .collect();
     for name in found {
