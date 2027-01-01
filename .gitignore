@@ -5,3 +5,15 @@ CHANGELOG.md
 .vscode
 .env*
 /local
+
+# What running skeep here makes: the store, its keys, the CA and a configuration.
+/data
+/skeep.toml
+/ca.pem
+/ca-key.pem
+master.key
+admin-token
+*.db
+*.db-wal
+*.db-shm
+.playwright-mcp

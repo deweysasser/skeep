@@ -120,12 +120,25 @@ administrators named in `[oidc]` are always admitted.
 - **Sharing.** Only a system secret is shared: with every user, with named users, or with groups from the
   provider's `groups` claim (as of the person's last sign-in). Whoever it is shared with may grant it to their own
   agents, and cannot change it. Take it back and it leaves their agents at once.
-- **Administrator grants.** An administrator may grant any secret to any agent. Such a grant stays whatever the
-  agent's owner holds; the owner may withdraw it, and cannot widen it or put it back.
+- **Grants that stay.** A grant is the agent's owner's: they must hold the secret, and it goes when they stop. An
+  administrator may instead make one that stays whatever the owner holds (the "Stays" box; `name!` or
+  `name:read!` in the API and the CLI), for any secret and any agent. The owner may withdraw such a grant, and
+  cannot widen it or put it back.
+- **Limits.** A secret has at most 16 bindings and an agent at most 32 secrets; there is no limit on how many
+  agents use one secret. A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules.
+- **Groups cannot be dropped.** A sign-in whose token says nothing of groups is refused while the person has
+  groups on record; an administrator can clear them on the Users page. Set `scopes` in `[oidc]` when the provider
+  sends groups only if asked (`scopes = ["openid", "email", "profile", "groups"]`).
+- **One provider.** A user is known by the provider's subject. A store with users refuses to start under a
+  different `issuer`.
 - **A user's secret and private addresses.** A secret approves its own endpoint. One that belongs to the system
   does so wherever the endpoint is. One that belongs to a user does so for public addresses only; for a private
-  address an allow rule must also cover the agent. An administrator's rule can be for a user or for a group from the provider (every agent of
-  theirs, now and later; group membership is as of each person's last sign-in), so "let Ann reach 10.0.0.5" lets her bind a secret to that machine and no other.
+  address an allow rule about that address must also cover the agent. An administrator's rule can be for a user
+  or for a group from the provider (every agent of theirs, now and later; group membership is as of each person's
+  last sign-in), so "let Ann reach 10.0.0.5" lets her bind a secret to that machine and no other.
+- **Names and private addresses.** An allow rule for a name opens it where the name is public. Whoever answers
+  for a name chooses its address, so a private address is opened only by a rule about addresses (`cidr`, or an
+  address as `host`).
 - **Network access.** A user decides where their agents connect (rules for their own agents, and the yes/no/default
   choice) only when an administrator has allowed them to. Rules for every agent are an administrator's.
 - A user who is no longer admitted cannot sign in, and their session ends at their next request; their agents go

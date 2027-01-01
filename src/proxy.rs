@@ -9,8 +9,12 @@
 //! Every error path refuses the request. Nothing is ever forwarded "without the
 //! secret instead".
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -20,13 +24,13 @@ use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::{CertificateDer, ServerName};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
@@ -40,6 +44,15 @@ use crate::stats;
 
 /// Time allowed for a client to send its request head.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same, on the proxy's own listener, where the client may not have said who it is.
+const FIRST_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a relay of raw bytes (a passthrough tunnel, or a WebSocket) may carry
+/// nothing in either direction before it is closed.
+const RELAY_IDLE: Duration = Duration::from_secs(300);
+/// How often an intercepted HTTP/2 client is asked whether it is still there, and how
+/// long it has to answer.
+const H2_PING: Duration = Duration::from_secs(30);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// Time allowed for a name to resolve.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for a TCP connection to one upstream address.
@@ -72,7 +85,233 @@ const HOP_BY_HOP: &[&str] = &[
 /// One of the proxy's connection slots. Whatever serves a client connection holds a
 /// clone, including the tunnel that outlives the `CONNECT` request, so the limit counts
 /// open tunnels and not only connections still exchanging headers.
-type Slot = Arc<OwnedSemaphorePermit>;
+type Slot = Arc<Held>;
+
+/// How the connection slots are shared out, so that no one client has them all.
+#[derive(Debug)]
+struct Limits {
+    /// Connections that have not authenticated, oldest first, by the address they
+    /// come from. Each can be told to end.
+    unproven: std::sync::Mutex<HashMap<IpAddr, Vec<(u64, CancellationToken)>>>,
+    /// Connections by the agent they authenticated as.
+    agents: std::sync::Mutex<HashMap<String, usize>>,
+    next: AtomicU64,
+    per_peer: usize,
+    per_agent: usize,
+}
+
+impl Limits {
+    fn new(max_connections: usize) -> Self {
+        Self {
+            unproven: std::sync::Mutex::default(),
+            agents: std::sync::Mutex::default(),
+            next: AtomicU64::new(0),
+            // Four addresses that say nothing, or two agents, are needed to fill the
+            // proxy; one cannot.
+            per_peer: (max_connections / 4).max(1),
+            per_agent: (max_connections / 2).max(1),
+        }
+    }
+
+    fn forget(&self, peer: IpAddr, id: u64) {
+        let mut unproven = self
+            .unproven
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = unproven.get_mut(&peer) {
+            list.retain(|(other, _)| *other != id);
+            if list.is_empty() {
+                unproven.remove(&peer);
+            }
+        }
+    }
+}
+
+/// One connection slot, counted against its peer's address until the client
+/// authenticates and against that agent from then on.
+pub struct Held {
+    _permit: OwnedSemaphorePermit,
+    limits: Arc<Limits>,
+    peer: IpAddr,
+    id: u64,
+    /// Cancelled when the connection must make way: it has not authenticated and
+    /// its address has opened too many more since.
+    evicted: CancellationToken,
+    agent: std::sync::Mutex<Option<String>>,
+}
+
+impl Held {
+    /// Counts a new connection against its address. When the address has its share
+    /// of connections that have not authenticated, the oldest of them is ended: an
+    /// agent says who it is at once, so the one that has waited longest is the one
+    /// least likely to be an agent. Refusing the new one instead would let whoever
+    /// holds the share keep every agent at that address out.
+    fn new(permit: OwnedSemaphorePermit, limits: Arc<Limits>, peer: IpAddr) -> Self {
+        let id = limits.next.fetch_add(1, Ordering::Relaxed);
+        let evicted = CancellationToken::new();
+        {
+            let mut unproven = limits
+                .unproven
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let list = unproven.entry(peer).or_default();
+            list.push((id, evicted.clone()));
+            if list.len() > limits.per_peer {
+                list.remove(0).1.cancel();
+            }
+        }
+        Self {
+            _permit: permit,
+            limits,
+            peer,
+            id,
+            evicted,
+            agent: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Counts the connection as this agent's. False when the agent has its share.
+    fn prove(&self, agent: &str) -> bool {
+        let mut mine = self
+            .agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mine.is_some() {
+            return true;
+        }
+        {
+            let mut agents = self
+                .limits
+                .agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let n = agents.entry(agent.to_string()).or_insert(0);
+            if *n >= self.limits.per_agent {
+                return false;
+            }
+            *n += 1;
+        }
+        self.limits.forget(self.peer, self.id);
+        *mine = Some(agent.to_string());
+        true
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let agent = self
+            .agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match agent.as_ref() {
+            Some(agent) => {
+                let mut agents = self
+                    .limits
+                    .agents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(n) = agents.get_mut(agent) {
+                    *n -= 1;
+                    if *n == 0 {
+                        agents.remove(agent);
+                    }
+                }
+            }
+            None => self.limits.forget(self.peer, self.id),
+        }
+    }
+}
+
+/// A stream that notes when bytes last moved through it.
+struct Watched<S> {
+    inner: S,
+    seen: Arc<AtomicU64>,
+    since: Instant,
+}
+
+impl<S> Watched<S> {
+    fn touch(&self) {
+        self.seen
+            .store(self.since.elapsed().as_secs(), Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.touch();
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Relays bytes both ways until either side ends, or nothing has moved for
+/// [`RELAY_IDLE`]. Gives the bytes sent each way, when it ended of itself.
+async fn relay<A, B>(a: A, b: B) -> (u64, u64)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let since = Instant::now();
+    let seen = Arc::new(AtomicU64::new(0));
+    let watch = |inner| Watched {
+        inner,
+        seen: seen.clone(),
+        since,
+    };
+    let (mut a, mut b) = (
+        watch(a),
+        Watched {
+            inner: b,
+            seen: seen.clone(),
+            since,
+        },
+    );
+    let copy = tokio::io::copy_bidirectional(&mut a, &mut b);
+    tokio::pin!(copy);
+    loop {
+        tokio::select! {
+            copied = &mut copy => return copied.unwrap_or((0, 0)),
+            () = tokio::time::sleep(RELAY_IDLE / 4) => {
+                let quiet = since.elapsed().as_secs() - seen.load(Ordering::Relaxed);
+                if quiet >= RELAY_IDLE.as_secs() {
+                    return (0, 0);
+                }
+            }
+        }
+    }
+}
 
 /// How many recent events are kept for the management API to show.
 const ACTIVITY_LIMIT: usize = 500;
@@ -193,6 +432,7 @@ pub struct Proxy {
     ca: Arc<Authority>,
     roots: Arc<rustls::RootCertStore>,
     slots: Arc<Semaphore>,
+    limits: Arc<Limits>,
     /// Name lookups run on a shared pool of threads and cannot be cancelled; this
     /// keeps slow ones from taking all of it.
     lookups: Arc<Semaphore>,
@@ -249,6 +489,7 @@ impl Proxy {
             ca: Arc::new(ca),
             roots: Arc::new(roots),
             slots: Arc::new(Semaphore::new(max_connections)),
+            limits: Arc::new(Limits::new(max_connections)),
             lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
         })
     }
@@ -302,6 +543,7 @@ impl Proxy {
                     }
                 },
             };
+            let slot = Held::new(slot, self.limits.clone(), peer.ip());
             let proxy = self.clone();
             tokio::spawn(async move {
                 proxy.client(stream, peer, Arc::new(slot)).await;
@@ -312,6 +554,7 @@ impl Proxy {
     /// One client connection: plain HTTP/1.1 carrying `CONNECT` or absolute-form requests.
     async fn client(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
         let _ = stream.set_nodelay(true);
+        let evicted = slot.evicted.clone();
         let service = service_fn(move |req| {
             let proxy = self.clone();
             let slot = slot.clone();
@@ -319,13 +562,21 @@ impl Proxy {
         });
         let conn = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(HEADER_TIMEOUT)
+            .header_read_timeout(FIRST_HEAD_TIMEOUT)
             .max_buf_size(MAX_HEAD_BYTES)
             .max_headers(MAX_HEADERS)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades();
-        if let Err(e) = conn.await {
-            tracing::debug!(peer = %peer, error = %e, "Client connection ended with an error");
+        tokio::select! {
+            result = conn => {
+                if let Err(e) = result {
+                    tracing::debug!(peer = %peer, error = %e, "Client connection ended with an error");
+                }
+            }
+            // Only ever cancelled before the client has authenticated.
+            () = evicted.cancelled() => {
+                stats::count("requests", 1, &[("decision", "crowded")]);
+            }
         }
     }
 
@@ -353,6 +604,18 @@ impl Proxy {
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));
             return res;
         };
+
+        if !slot.prove(&agent.name) {
+            tracing::warn!(agent = %agent.name, "Refused a connection: the agent has its share open");
+            stats::count("requests", 1, &[("decision", "crowded")]);
+            let mut res = text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "skeep: this agent has too many connections open\n",
+            );
+            res.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return res;
+        }
 
         if req.method() == Method::CONNECT {
             self.connect(req, agent, slot).await
@@ -569,16 +832,13 @@ impl Proxy {
                     tracing::info!(error = format!("{e:#}"), "Intercepted connection failed");
                 }
             } else {
-                let mut client = client;
-                let mut upstream = upstream;
-                let copied = tokio::select! {
-                    copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => copied,
+                let (sent, received) = tokio::select! {
+                    copied = relay(client, upstream) => copied,
                     reason = revoked(&tunnel, None) => {
                         close(&tunnel, reason);
-                        Ok((0, 0))
+                        (0, 0)
                     }
                 };
-                let (sent, received) = copied.unwrap_or((0, 0));
                 tracing::info!(
                     agent = %tunnel.agent.name, host = %tunnel.host, address = %ip, port,
                     decision, sent, received,
@@ -653,6 +913,13 @@ impl Proxy {
         };
         let response = sender.send_request(Request::from_parts(parts, body)).await;
         let status = response.as_ref().map_or(502, |r| r.status().as_u16());
+        self.shared.record(
+            &agent,
+            &host,
+            port,
+            "plain",
+            format!("{method} {path} -> {status}"),
+        );
         tracing::info!(
             agent = %agent.name, host = %host, address = %ip, port,
             decision = "plain", method = %method, path, status,
@@ -757,10 +1024,7 @@ impl Proxy {
         // When the upstream connection ends, end the client's too, as a plain tunnel would.
         // When the tunnel is no longer allowed, end it at once, whatever it is carrying.
         if h2 {
-            let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                .timer(TokioTimer::new())
-                .max_header_list_size(u32::try_from(MAX_HEAD_BYTES).unwrap_or(u32::MAX))
-                .serve_connection(TokioIo::new(tls), service);
+            let conn = h2_server().serve_connection(TokioIo::new(tls), service);
             tokio::pin!(conn);
             tokio::select! {
                 result = conn.as_mut() => result?,
@@ -841,11 +1105,11 @@ struct Tunnel {
 /// is never shared.
 enum Link {
     Http1 {
-        sender: Mutex<hyper::client::conn::http1::SendRequest<Incoming>>,
+        sender: Mutex<hyper::client::conn::http1::SendRequest<Body>>,
         closed: CancellationToken,
     },
     Http2 {
-        sender: hyper::client::conn::http2::SendRequest<Incoming>,
+        sender: hyper::client::conn::http2::SendRequest<Body>,
         closed: CancellationToken,
     },
     /// The upstream connection could not be made; every request gets this message.
@@ -899,7 +1163,7 @@ impl Link {
         }
     }
 
-    async fn send(&self, req: Request<Incoming>) -> Result<Response<Incoming>, String> {
+    async fn send(&self, req: Request<Body>) -> Result<Response<Incoming>, String> {
         match self {
             Self::Http1 { sender, .. } => {
                 // HTTP/1.1 carries one exchange at a time.
@@ -1003,43 +1267,23 @@ async fn forward(
         Ok(agent) => agent,
         Err(refusal) => return refusal,
     };
+    let held = agent.clone();
     let agent = &agent;
 
-    // The request must be for the host the tunnel was opened to. Otherwise a secret
-    // bound to one site could be delivered to another site at the same address.
-    if !names_tunnel_host(&req, tunnel) {
-        tracing::warn!(
-            agent = %agent.name, host = %tunnel.host, port = tunnel.port,
-            "Refused a request naming a different host from its CONNECT"
-        );
-        stats::count("intercepted", 1, &[("result", "misdirected")]);
-        return text(
-            StatusCode::MISDIRECTED_REQUEST,
-            format!("skeep: the request must be for {}\n", tunnel.host),
-        );
-    }
-
-    // TRACE asks the server to send the request back, headers and all, in the body.
-    // That would hand an injected secret to the agent, so it is never forwarded.
-    // Method names are case-sensitive, but not every server treats them so, and
-    // TRACK is an old name for the same thing. CONNECT has no meaning in here.
-    if ["TRACE", "TRACK", "CONNECT"]
-        .iter()
-        .any(|m| method.as_str().eq_ignore_ascii_case(m))
-    {
-        stats::count("intercepted", 1, &[("result", "refused")]);
-        return text(
-            StatusCode::METHOD_NOT_ALLOWED,
-            format!("skeep: {method} is not allowed on an intercepted connection\n"),
-        );
+    if let Some(refusal) = unfit(&req, tunnel, agent) {
+        return refusal;
     }
 
     let injections = agent.injections(&tunnel.host, tunnel.port, &method, &path);
     let names: Vec<&str> = injections.iter().map(|i| i.secret.name.as_str()).collect();
     let secrets = names.join(",");
 
-    // An HTTP/1.1 upgrade (WebSocket) needs both ends handed over after the response.
-    let upgrade = (!h2 && req.headers().contains_key(header::UPGRADE)).then(|| {
+    // An HTTP/1.1 upgrade needs both ends handed over after the response. Only a
+    // WebSocket is: after any other protocol the bytes would be requests nobody
+    // judged, on the connection that carried the secret. Another `Upgrade` header is
+    // dropped with the other hop-by-hop headers, and the request goes on without it.
+    let websocket = asks_for_websocket(&req);
+    let upgrade = (!h2 && websocket).then(|| {
         (
             req.headers().get(header::UPGRADE).cloned(),
             hyper::upgrade::on(&mut req),
@@ -1078,6 +1322,7 @@ async fn forward(
         };
     }
 
+    let body = without_trailers(body, !injections.is_empty());
     let result = link.send(Request::from_parts(parts, body)).await;
     let status = result.as_ref().map_or(502, |r| r.status().as_u16());
     let error = result.as_ref().err().map(String::as_str);
@@ -1102,12 +1347,102 @@ async fn forward(
     for injection in &injections {
         redact(response.headers_mut(), &injection.secret.value);
     }
+    // The words after the status code are the server's to choose, and hyper keeps
+    // them when they are not the usual ones. They could be the secret.
+    response
+        .extensions_mut()
+        .remove::<hyper::ext::ReasonPhrase>();
 
     if switching && let Some((_, client_side)) = upgrade {
         let seen = (!injections.is_empty()).then_some(version);
         switch_protocols(&mut response, protocol, client_side, tunnel.clone(), seen);
     }
-    response.map(BodyExt::boxed)
+    if injections.is_empty() {
+        return response.map(BodyExt::boxed);
+    }
+    redacting_trailers(response, held)
+}
+
+fn h2_server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
+    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .keep_alive_interval(H2_PING)
+        .keep_alive_timeout(H2_PING_TIMEOUT)
+        .max_header_list_size(u32::try_from(MAX_HEAD_BYTES).unwrap_or(u32::MAX));
+    builder
+}
+
+/// Refuses a request that must not be forwarded whatever the policy says.
+fn unfit(req: &Request<Incoming>, tunnel: &Tunnel, agent: &Agent) -> Option<Response<Body>> {
+    let method = req.method();
+    // The request must be for the host the tunnel was opened to. Otherwise a secret
+    // bound to one site could be delivered to another site at the same address.
+    if !names_tunnel_host(req, tunnel) {
+        tracing::warn!(
+            agent = %agent.name, host = %tunnel.host, port = tunnel.port,
+            "Refused a request naming a different host from its CONNECT"
+        );
+        stats::count("intercepted", 1, &[("result", "misdirected")]);
+        return Some(text(
+            StatusCode::MISDIRECTED_REQUEST,
+            format!("skeep: the request must be for {}\n", tunnel.host),
+        ));
+    }
+
+    // TRACE asks the server to send the request back, headers and all, in the body.
+    // That would hand an injected secret to the agent, so it is never forwarded.
+    // Method names are case-sensitive, but not every server treats them so, and
+    // TRACK is an old name for the same thing. CONNECT has no meaning in here.
+    if ["TRACE", "TRACK", "CONNECT"]
+        .iter()
+        .any(|m| method.as_str().eq_ignore_ascii_case(m))
+    {
+        stats::count("intercepted", 1, &[("result", "refused")]);
+        return Some(text(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("skeep: {method} is not allowed on an intercepted connection\n"),
+        ));
+    }
+
+    None
+}
+
+fn asks_for_websocket(req: &Request<Incoming>) -> bool {
+    req.method() == Method::GET
+        && req
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+/// Trailers are headers that arrive late. With a secret in the request the agent
+/// sends none: one could name the header the secret is in, or an override.
+fn without_trailers(body: Incoming, injected: bool) -> Body {
+    if !injected {
+        return body.boxed();
+    }
+    body.map_frame(|frame| match frame.into_data() {
+        Ok(data) => Frame::data(data),
+        Err(_) => Frame::data(Bytes::new()),
+    })
+    .boxed()
+}
+
+/// Trailers can echo the request as headers can.
+fn redacting_trailers(response: Response<Incoming>, agent: Arc<Agent>) -> Response<Body> {
+    response.map(|body| {
+        body.map_frame(move |frame| match frame.into_trailers() {
+            Ok(mut trailers) => {
+                for grant in &agent.secrets {
+                    redact(&mut trailers, &grant.secret.value);
+                }
+                Frame::trailers(trailers)
+            }
+            Err(frame) => frame,
+        })
+        .boxed()
+    })
 }
 
 /// Writes each secret into the request, replacing whatever the agent put there: the
@@ -1118,7 +1453,14 @@ fn inject(
     agent: &str,
 ) -> Result<(), Response<Body>> {
     for injection in injections {
-        headers.remove(&injection.binding.header);
+        // And every spelling of it that a server might read as the same header.
+        let same = |name: &HeaderName| {
+            name.as_str().replace('_', "-") == injection.binding.header.as_str().replace('_', "-")
+        };
+        let twins: Vec<HeaderName> = headers.keys().filter(|name| same(name)).cloned().collect();
+        for twin in twins {
+            headers.remove(twin);
+        }
         match injection.binding.header_value(&injection.secret.value) {
             Ok(value) => {
                 headers.insert(injection.binding.header.clone(), value);
@@ -1256,9 +1598,8 @@ fn switch_protocols(
     tokio::spawn(async move {
         // The tunnel holds the connection slot for as long as the relay runs.
         if let (Ok(client), Ok(upstream)) = (client_side.await, upstream_side.await) {
-            let (mut client, mut upstream) = (TokioIo::new(client), TokioIo::new(upstream));
             tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                _ = relay(TokioIo::new(client), TokioIo::new(upstream)) => {}
                 reason = revoked(&tunnel, seen) => close(&tunnel, reason),
             }
         }
@@ -1329,11 +1670,26 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-/// Replaces any header value that contains `secret`.
+/// Replaces any header value that contains `secret`, and removes any header whose
+/// name does.
 fn redact(headers: &mut HeaderMap, secret: &Secret) {
     let needle = secret.expose();
     if needle.is_empty() {
         return;
+    }
+    let lower = needle.to_ascii_lowercase();
+    let named: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            name.as_str()
+                .as_bytes()
+                .windows(lower.len())
+                .any(|w| w == lower)
+        })
+        .cloned()
+        .collect();
+    for name in named {
+        headers.remove(name);
     }
     for value in headers.values_mut() {
         if value.as_bytes().windows(needle.len()).any(|w| w == needle) {

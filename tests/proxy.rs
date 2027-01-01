@@ -330,7 +330,7 @@ token_sha256 = "{hash}"
 
 [[rule]]
 action = "allow"
-host = "localhost"
+cidr = "127.0.0.0/8"
 ports = [{port}]
 agents = ["allowed"]
 "#,
@@ -1017,15 +1017,23 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
     let state = field(&to, "state").unwrap();
     *idp.claims.lock().unwrap() = claims(&field(&to, "nonce").unwrap(), "boss@example.com");
 
-    // Without the cookie of the browser that started it, the answer is refused, and
-    // the state is spent: the right browser cannot use it afterwards either.
+    // Without the cookie of the browser that started it, the answer is refused; so
+    // is a cookie that was not made here, and one from another sign-in.
     let response = callback(state.clone(), None).await;
     assert_eq!(response.status(), 400);
     let response = callback(state.clone(), Some("someone-else".into())).await;
     assert_eq!(response.status(), 403);
     assert!(set_cookie(&response, "skeep_session").is_none());
-    let response = callback(state, Some(cookie)).await;
+    let (_, another) = begin().await;
+    let response = callback(state, Some(another)).await;
     assert_eq!(response.status(), 403);
+    assert!(set_cookie(&response, "skeep_session").is_none());
+    // Starting sign-ins without end takes nothing from one already started: the
+    // server keeps none of them.
+    for _ in 0..300 {
+        begin().await;
+    }
+    drop(cookie);
 
     // A whole sign-in.
     let (to, cookie) = begin().await;
@@ -1063,7 +1071,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         .unwrap()
         .json_value()
         .await;
-    assert_eq!(who["actor"], "user:boss@example.com");
+    assert_eq!(who["actor"], "user:boss@example.com (sub|boss@example.com)");
     assert_eq!(who["via"], "oidc");
     let csrf = who["csrf"].as_str().unwrap().to_string();
 

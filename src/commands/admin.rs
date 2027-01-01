@@ -240,6 +240,9 @@ impl ApiArgs {
         // Never through a proxy: the environment may well name skeep itself as one.
         let client = reqwest::Client::builder()
             .no_proxy()
+            // The token, and a secret's value, go to the address given and nowhere
+            // that address points.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
         let url = format!("{}/api/v1/{path}", self.api.trim_end_matches('/'));

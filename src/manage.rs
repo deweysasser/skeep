@@ -43,7 +43,11 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_LIST: u32 = 1000;
 /// How long a sign-in lasts. Sessions are kept in memory: a restart ends them all.
 const SESSION_TTL: Duration = Duration::from_hours(12);
-const MAX_SESSIONS: usize = 256;
+const MAX_SESSIONS: usize = 1024;
+/// Sessions one person may have at once.
+const MAX_SESSIONS_EACH: usize = 8;
+/// Time allowed for a request's body to arrive once its head has.
+const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_COOKIE: &str = "skeep_session";
 const LOGIN_COOKIE: &str = "skeep_login";
 
@@ -83,7 +87,14 @@ struct Person {
 
 impl Person {
     fn who(&self) -> Who {
-        Who::user(format!("user:{}", self.label), self.id.as_str(), self.admin)
+        // The label is what the provider calls them and can change or be shared;
+        // the id is who they are.
+        let actor = if self.label == self.id {
+            format!("user:{}", self.id)
+        } else {
+            format!("user:{} ({})", self.label, self.id)
+        };
+        Who::user(actor, self.id.as_str(), self.admin)
     }
 }
 
@@ -252,11 +263,15 @@ impl Manage {
         let body = Limited::new(req.into_body(), MAX_BODY_BYTES);
         // The body is read only for an authenticated caller, and without the store held.
         let actor = caller.who.actor.clone();
-        let Ok(body) = body
-            .collect()
-            .await
-            .map(http_body_util::Collected::to_bytes)
-        else {
+        // A body that never arrives must not hold the connection, and with it one
+        // of the listener's few slots.
+        let Ok(body) = tokio::time::timeout(BODY_TIMEOUT, body.collect()).await else {
+            return finish(error(
+                StatusCode::REQUEST_TIMEOUT,
+                "the request body took too long",
+            ));
+        };
+        let Ok(body) = body.map(http_body_util::Collected::to_bytes) else {
             return finish(error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the request is too large",
@@ -433,27 +448,14 @@ impl Manage {
             admin,
         };
         let actor = person.who().actor;
-        {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sessions.retain(|_, s| s.expires > Instant::now());
-            if sessions.len() >= MAX_SESSIONS {
-                return refused(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many people are signed in",
-                );
-            }
-            sessions.insert(
-                session_key(&String::from_utf8_lossy(id.expose())),
-                Session {
-                    person,
-                    csrf,
-                    expires: Instant::now() + SESSION_TTL,
-                },
-            );
-        }
+        self.keep(
+            session_key(&String::from_utf8_lossy(id.expose())),
+            Session {
+                person,
+                csrf,
+                expires: Instant::now() + SESSION_TTL,
+            },
+        );
         tracing::info!(actor, "Signed in");
         let mut reply = redirect("/");
         set_cookie(
@@ -476,24 +478,42 @@ impl Manage {
         admin: bool,
     ) -> Result<crate::store::UserView, (StatusCode, &'static str)> {
         let manage = self.clone();
-        let (id, label, groups) = (
+        let (id, label, groups, claimed) = (
             who.subject.clone(),
             who.label().to_string(),
             who.groups.clone(),
+            who.groups_claimed,
         );
         let recorded = tokio::task::spawn_blocking(move || {
             let mut store = manage
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A person cannot drop their groups, and with them what is denied to
+            // those groups, by getting a token that does not mention groups: asking
+            // the provider for less is enough to get one.
+            if !claimed && store.user(&id)?.is_some_and(|u| !u.groups.is_empty()) {
+                return anyhow::Ok(None);
+            }
             let (user, policy) = store.sign_in(&id, &label, admin, &groups)?;
             // Their groups may have changed what their agents hold.
             manage.shared.set_policy(policy);
-            anyhow::Ok(user)
+            anyhow::Ok(Some(user))
         })
         .await;
         match recorded {
-            Ok(Ok(user)) => Ok(user),
+            Ok(Ok(Some(user))) => Ok(user),
+            Ok(Ok(None)) => {
+                tracing::warn!(
+                    user = who.subject,
+                    "Refused a sign-in that would drop the person's groups"
+                );
+                Err((
+                    StatusCode::FORBIDDEN,
+                    "the provider said nothing of your groups this time, and you had some; \
+                     sign in again, or ask an administrator to clear your groups",
+                ))
+            }
             Ok(Err(e)) => {
                 tracing::warn!(error = format!("{e:#}"), "A sign-in could not be recorded");
                 Err((StatusCode::SERVICE_UNAVAILABLE, "you could not be recorded"))
@@ -720,10 +740,18 @@ impl Manage {
             ("PUT", ["users", user]) => parse::<UpdateUser>(body).and_then(|input| {
                 let user = id(user)?;
                 let policy = store.update_user(who, &user, input.admitted, input.rules)?;
+                if input.admitted == Some(false) {
+                    self.sign_out(&user);
+                }
+                Ok(self.apply(policy, &json!({ "id": user })))
+            }),
+            ("DELETE", ["users", user, "groups"]) => id(user).and_then(|user| {
+                let policy = store.clear_groups(who, &user)?;
                 Ok(self.apply(policy, &json!({ "id": user })))
             }),
             ("DELETE", ["users", user]) => id(user).and_then(|user| {
                 let policy = store.delete_user(who, &user)?;
+                self.sign_out(&user);
                 Ok(self.apply(policy, &json!({})))
             }),
             ("GET", ["settings"]) => store
@@ -751,6 +779,48 @@ impl Manage {
             ("GET", ["activity"]) => self.activity(store, who, limit as usize),
             _ => Err(Error::NotFound("that path and method".into())),
         }
+    }
+
+    /// Keeps a new session, making room for it if need be.
+    fn keep(&self, key: String, session: Session) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, s| s.expires > Instant::now());
+        // Nobody is kept out because others are signed in, or because one person
+        // is signed in many times: the oldest session gives way, the person's
+        // own first.
+        let oldest = |sessions: &HashMap<String, Session>, of: Option<&str>| {
+            sessions
+                .iter()
+                .filter(|(_, s)| of.is_none_or(|id| s.person.id == id))
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(key, _)| key.clone())
+        };
+        let mine = sessions
+            .values()
+            .filter(|s| s.person.id == session.person.id)
+            .count();
+        let gives_way = if mine >= MAX_SESSIONS_EACH {
+            oldest(&sessions, Some(&session.person.id))
+        } else if sessions.len() >= MAX_SESSIONS {
+            oldest(&sessions, None)
+        } else {
+            None
+        };
+        if let Some(key) = gives_way {
+            sessions.remove(&key);
+        }
+        sessions.insert(key, session);
+    }
+
+    /// Ends every session of one person.
+    fn sign_out(&self, user: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, s| s.person.id != user);
     }
 
     /// Puts a committed change into force and answers with `body`.

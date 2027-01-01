@@ -189,17 +189,21 @@ impl Policy {
         {
             return Decision::Deny(format!("denied by rule {}", i + 1));
         }
+        // A rule that allows a name allows it where the name is public. Whoever
+        // answers for the name chooses the address, and could choose this machine
+        // or one beside it; a private address is opened by a rule about addresses.
+        let public = is_public(addr);
         let allowed = self
             .rules
             .iter()
-            .position(|r| r.action == Action::Allow && applies(r));
+            .position(|r| r.action == Action::Allow && applies(r) && (public || r.by_address()));
         match agent.binding_for(host, port) {
             Some(any_address) if any_address || is_public(addr) || allowed.is_some() => {
                 return Decision::Intercept;
             }
             Some(_) => {
                 return Decision::Deny(format!(
-                    "{addr} is a private address: the secret for it is a user's, and no rule allows it"
+                    "{host} is at a private address: the secret for it is a user's, and no rule allows it"
                 ));
             }
             None => {}
@@ -211,7 +215,9 @@ impl Policy {
             return if is_public(addr) {
                 Decision::Passthrough(Reason::AllAccess)
             } else {
-                Decision::Deny(format!("{addr} is a private address and no rule allows it"))
+                Decision::Deny(format!(
+                    "{host} is at a private address and no rule allows it"
+                ))
             };
         }
         Decision::Deny("no secret or rule approves this endpoint".into())
@@ -251,6 +257,14 @@ impl Policy {
 }
 
 impl Rule {
+    /// Whether the rule names addresses and not a name.
+    fn by_address(&self) -> bool {
+        matches!(
+            self.target,
+            Target::Cidr(_) | Target::Host(HostPattern::Exact(Host::Ip(_)))
+        )
+    }
+
     fn applies(&self, agent: &str, host: &Host, addr: IpAddr, port: u16) -> bool {
         let target = match &self.target {
             // A rule that names an address is about that address, however the agent
@@ -335,8 +349,11 @@ impl Agent {
 
 impl Binding {
     fn matches(&self, host: &Host, port: u16, method: &Method, path: &str) -> bool {
-        // Never on TRACE: the server would echo the secret back in the response body.
-        method != Method::TRACE
+        // Never on TRACE, however it is written: the server would echo the secret
+        // back in the response body.
+        !["TRACE", "TRACK"]
+            .iter()
+            .any(|m| method.as_str().eq_ignore_ascii_case(m))
             && self.port == port
             && self.host.matches(host)
             && self.methods.as_ref().is_none_or(|m| m.contains(method))
@@ -403,17 +420,47 @@ fn path_is_under(path: &str, prefix: &str) -> bool {
     let tricky = (!inner.is_empty()
         && inner
             .split('/')
+            .map(|seg| seg.replace("%20", ""))
             .any(|seg| seg.is_empty() || seg == "." || seg == ".."))
         || path.contains([';', '\\'])
         || ["%2e", "%2f", "%5c", "%3b", "%25"]
             .iter()
             .any(|encoded| lower.contains(encoded));
-    if tricky {
+    if tricky || !plainly_encoded(path) {
         return false;
     }
     let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
     path.strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether a path is written so that every server reads the same bytes: printable
+/// ASCII, and each `%` the start of an escape for a printable ASCII character or a
+/// space (a segment that is dots and spaces is refused where this is called).
+///
+/// Servers differ on the rest: a second layer of encoding, `%u` escapes, bytes that
+/// are not valid UTF-8 or are a long way of writing a dot, characters that fold to
+/// a dot or a slash, and the control characters and spaces some of them trim.
+fn plainly_encoded(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x21..0x7f).contains(&b) {
+            return false;
+        }
+        if b == b'%' {
+            let escape = bytes
+                .get(i + 1..i + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok());
+            match escape.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                Some(decoded) if (0x20..0x7f).contains(&decoded) => i += 2,
+                _ => return false,
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -693,9 +740,22 @@ mod tests {
             policy.decide(&a, &host("box"), ip("10.1.1.1"), 23),
             Decision::Deny(_)
         ));
+        // A rule for a name opens the name where it is public, and not at whatever
+        // private address its owner points it to.
         assert_eq!(
-            policy.decide(&a, &host("nas.lan"), ip("192.168.1.5"), 445),
+            policy.decide(&a, &host("nas.lan"), ip("93.184.216.34"), 445),
             Decision::Passthrough(Reason::Rule(1))
+        );
+        for private in ["192.168.1.5", "127.0.0.1", "169.254.169.254"] {
+            assert!(matches!(
+                policy.decide(&a, &host("nas.lan"), ip(private), 445),
+                Decision::Deny(_)
+            ));
+        }
+        // With a rule for the address as well, it is open.
+        assert_eq!(
+            policy.decide(&a, &host("nas.lan"), ip("10.1.1.1"), 22),
+            Decision::Passthrough(Reason::Rule(0))
         );
     }
 
@@ -814,6 +874,20 @@ mod tests {
             "/v1//models",
             "//v1/models",
             "/v1/a\\b",
+            // What only some servers decode, fold or trim.
+            "/v1/%%32e%%32e/admin",
+            "/v1/.%09./admin",
+            "/v1/..%00/admin",
+            "/v1/..%20/admin",
+            "/v1/%20/admin",
+            "/v1/%c0%ae%c0%ae/admin",
+            "/v1/..%c0%afadmin",
+            "/v1/%u002e%u002e/admin",
+            "/v1/\u{ff0e}\u{ff0e}/admin",
+            "/v1/..\u{ff0f}admin",
+            "/v1/%zz/x",
+            "/v1/%",
+            "/v1/a b",
         ] {
             assert_eq!(names(tricky), Vec::<String>::new(), "{tricky}");
         }

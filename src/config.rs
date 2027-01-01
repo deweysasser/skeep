@@ -163,6 +163,7 @@ struct RawOidc {
     #[serde(default)]
     admins: Vec<String>,
     admin_group: Option<String>,
+    scopes: Option<Vec<String>>,
 }
 
 impl RawOidc {
@@ -197,6 +198,13 @@ impl RawOidc {
                 Ok(Secret::new(text.as_bytes().to_vec()))
             })
             .transpose()?;
+        let scopes = self
+            .scopes
+            .unwrap_or_else(|| ["openid", "email", "profile"].map(String::from).to_vec());
+        let word = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+        if !scopes.iter().any(|s| s == "openid") || !scopes.iter().all(word) {
+            bail!("oidc.scopes must be words, and include \"openid\"");
+        }
         Ok(crate::oidc::Settings {
             issuer: self.issuer,
             client_id: self.client_id,
@@ -204,6 +212,7 @@ impl RawOidc {
             public_url: self.public_url.trim_end_matches('/').to_string(),
             admins: self.admins,
             admin_group: self.admin_group,
+            scopes,
         })
     }
 }

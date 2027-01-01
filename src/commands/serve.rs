@@ -61,6 +61,7 @@ impl ServeArgs {
                 );
                 let oidc = oidc.map(crate::oidc::Oidc::new).transpose()?;
                 if let Some(oidc) = &oidc {
+                    store.pin_issuer(&oidc.settings().issuer)?;
                     tracing::info!(issuer = %oidc.settings().issuer, "People sign in with OIDC");
                 }
                 let manage = Arc::new(Manage::new(

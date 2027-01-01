@@ -9,11 +9,10 @@
 //! Everything the provider sends is hostile input until checked, and is limited in
 //! size before it is parsed.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::rand::SecureRandom;
 use aws_lc_rs::signature;
 use base64::Engine;
@@ -23,11 +22,12 @@ use serde_json::Value;
 
 use crate::secret::{Secret, TokenHash};
 
+/// What a login cookie is sealed as, so that nothing else sealed under the key is one.
+const LOGIN_AAD: &[u8] = b"skeep login cookie v1";
+/// Answered states remembered at once.
+const MAX_SPENT: usize = 4096;
 /// How long a person has to finish signing in at the provider.
 const LOGIN_TTL: Duration = Duration::from_mins(10);
-/// Sign-ins in progress at once. Starting one needs no credentials, so this is what
-/// bounds the memory a stranger can take.
-const MAX_PENDING: usize = 256;
 /// How long the provider's endpoints and keys are kept before asking again.
 const PROVIDER_TTL: Duration = Duration::from_hours(1);
 /// Keys are fetched again for an unknown key id, but not more often than this.
@@ -50,6 +50,8 @@ pub struct Settings {
     pub admins: Vec<String>,
     /// A group whose members are administrators, from the `groups` claim.
     pub admin_group: Option<String>,
+    /// What is asked of the provider. Some send groups only when asked for them.
+    pub scopes: Vec<String>,
 }
 
 /// Who the provider says has signed in.
@@ -59,6 +61,9 @@ pub struct Identity {
     /// Only an address the provider says it has verified.
     pub email: Option<String>,
     pub groups: Vec<String>,
+    /// Whether the token said anything about groups. One that does not is not one
+    /// that says there are none.
+    pub groups_claimed: bool,
 }
 
 impl Identity {
@@ -77,11 +82,13 @@ pub struct Begin {
     pub cookie: String,
 }
 
+/// What a sign-in in progress needs at its end. It is kept by the browser, sealed
+/// in its login cookie, and not by the server: starting a sign-in needs no
+/// credentials, so a table of them is one a stranger could fill or flush.
 struct Pending {
+    state: String,
     nonce: String,
     verifier: String,
-    browser: TokenHash,
-    made: Instant,
 }
 
 #[derive(Clone)]
@@ -119,7 +126,11 @@ pub struct Oidc {
     settings: Settings,
     http: reqwest::Client,
     provider: tokio::sync::Mutex<Option<Provider>>,
-    pending: Mutex<HashMap<String, Pending>>,
+    /// Seals login cookies. Made at start, so no sign-in outlives a restart.
+    sealing: LessSafeKey,
+    /// States already answered, so that an answer is good once. Forgetting one
+    /// early only lets the browser that holds its cookie use it again.
+    spent: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 impl std::fmt::Debug for Oidc {
@@ -144,11 +155,18 @@ impl Oidc {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(HTTP_TIMEOUT)
             .build()?;
+        let mut key = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut key)
+            .map_err(|_| anyhow::anyhow!("the system random source failed"))?;
+        let sealing = UnboundKey::new(&AES_256_GCM, &key)
+            .map(LessSafeKey::new)
+            .map_err(|_| anyhow::anyhow!("the login key could not be made"))?;
         Ok(Self {
             settings,
             http,
             provider: tokio::sync::Mutex::new(None),
-            pending: Mutex::new(HashMap::new()),
+            sealing,
+            spent: std::sync::Mutex::default(),
         })
     }
 
@@ -189,7 +207,7 @@ impl Oidc {
     /// Fails when the provider cannot be reached or too many sign-ins are in progress.
     pub async fn begin(&self) -> Result<Begin, String> {
         let provider = self.provider(false).await?;
-        let (state, nonce, verifier, cookie) = (random()?, random()?, random()?, random()?);
+        let (state, nonce, verifier) = (random()?, random()?, random()?);
         let challenge = B64.encode(aws_lc_rs::digest::digest(
             &aws_lc_rs::digest::SHA256,
             verifier.as_bytes(),
@@ -198,7 +216,7 @@ impl Oidc {
             ("response_type", "code"),
             ("client_id", &self.settings.client_id),
             ("redirect_uri", &self.redirect_uri()),
-            ("scope", "openid email profile"),
+            ("scope", &self.settings.scopes.join(" ")),
             ("state", &state),
             ("nonce", &nonce),
             ("code_challenge", &challenge),
@@ -211,30 +229,11 @@ impl Oidc {
         };
         let redirect = format!("{}{joiner}{query}", provider.authorization_endpoint);
 
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.retain(|_, p| p.made.elapsed() < LOGIN_TTL);
-        // Starting a sign-in needs no credentials, so a full table must not keep
-        // everyone out: the oldest unfinished one gives way.
-        if pending.len() >= MAX_PENDING
-            && let Some(oldest) = pending
-                .iter()
-                .min_by_key(|(_, p)| p.made)
-                .map(|(state, _)| state.clone())
-        {
-            pending.remove(&oldest);
-        }
-        pending.insert(
+        let cookie = self.seal(&Pending {
             state,
-            Pending {
-                nonce,
-                verifier,
-                browser: TokenHash::of(&Secret::new(cookie.clone().into_bytes())),
-                made: Instant::now(),
-            },
-        );
+            nonce,
+            verifier,
+        })?;
         Ok(Begin { redirect, cookie })
     }
 
@@ -244,19 +243,36 @@ impl Oidc {
     ///
     /// Returns why the sign-in is refused. The message names no token or code.
     pub async fn finish(&self, state: &str, code: &str, cookie: &str) -> Result<Identity, String> {
-        // A state is good once. Taking it out first means a second use finds nothing.
+        // The cookie is the browser's half and the state the provider's. A code is
+        // good once at the provider, which is what stops a second use.
         let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(state)
-            .filter(|p| p.made.elapsed() < LOGIN_TTL)
+            .unseal(cookie)
             .ok_or("this sign-in was not started here, or has expired")?;
-        if !pending
-            .browser
-            .matches(&Secret::new(cookie.as_bytes().to_vec()))
+        if !TokenHash::of(&Secret::new(pending.state.clone().into_bytes()))
+            .matches(&Secret::new(state.as_bytes().to_vec()))
         {
             return Err("this sign-in was started in a different browser".into());
+        }
+        {
+            let mut spent = self
+                .spent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spent.retain(|_, at| at.elapsed() < LOGIN_TTL);
+            if spent.len() >= MAX_SPENT
+                && let Some(oldest) = spent
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(state, _)| state.clone())
+            {
+                spent.remove(&oldest);
+            }
+            if spent
+                .insert(pending.state.clone(), Instant::now())
+                .is_some()
+            {
+                return Err("this sign-in was already answered".into());
+            }
         }
 
         let provider = self.provider(false).await?;
@@ -306,6 +322,50 @@ impl Oidc {
             }
             other => other.map_err(|e| e.to_string()),
         }
+    }
+
+    fn seal(&self, pending: &Pending) -> Result<String, String> {
+        let expires =
+            jiff::Timestamp::now().as_second() + i64::try_from(LOGIN_TTL.as_secs()).unwrap_or(600);
+        let mut sealed = format!(
+            "{expires}\n{}\n{}\n{}",
+            pending.state, pending.nonce, pending.verifier
+        )
+        .into_bytes();
+        let mut nonce = [0u8; NONCE_LEN];
+        aws_lc_rs::rand::fill(&mut nonce).map_err(|_| "the system random source failed")?;
+        self.sealing
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(LOGIN_AAD),
+                &mut sealed,
+            )
+            .map_err(|_| "the sign-in could not be started")?;
+        let mut cookie = nonce.to_vec();
+        cookie.append(&mut sealed);
+        Ok(B64.encode(cookie))
+    }
+
+    fn unseal(&self, cookie: &str) -> Option<Pending> {
+        let mut bytes = B64.decode(cookie).ok()?;
+        if bytes.len() < NONCE_LEN {
+            return None;
+        }
+        let mut sealed = bytes.split_off(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(&bytes).ok()?;
+        let plain = self
+            .sealing
+            .open_in_place(nonce, Aad::from(LOGIN_AAD), &mut sealed)
+            .ok()?;
+        let text = std::str::from_utf8(plain).ok()?;
+        let mut parts = text.split('\n');
+        let expires: i64 = parts.next()?.parse().ok()?;
+        let pending = Pending {
+            state: parts.next()?.to_string(),
+            nonce: parts.next()?.to_string(),
+            verifier: parts.next()?.to_string(),
+        };
+        (expires > jiff::Timestamp::now().as_second()).then_some(pending)
     }
 
     /// The provider's endpoints and keys, fetched when missing or old.
@@ -543,12 +603,12 @@ pub fn verify(
         return Err(because("it was issued to a different client"));
     }
     match claims["exp"].as_i64() {
-        Some(exp) if exp + CLOCK_SKEW_SECONDS > now => {}
+        Some(exp) if exp.saturating_add(CLOCK_SKEW_SECONDS) > now => {}
         _ => return Err(because("it has expired")),
     }
     if claims["nbf"]
         .as_i64()
-        .is_some_and(|nbf| nbf - CLOCK_SKEW_SECONDS > now)
+        .is_some_and(|nbf| nbf.saturating_sub(CLOCK_SKEW_SECONDS) > now)
     {
         return Err(because("it is not valid yet"));
     }
@@ -565,22 +625,29 @@ pub fn verify(
         .filter(|e| !e.is_empty() && e.len() <= 255 && !e.chars().any(char::is_control));
     // All of the groups or no sign-in. Rules are written about groups, and one
     // left out here would be a deny rule that does not apply.
-    let mut groups = Vec::new();
-    if let Some(claimed) = claims["groups"].as_array() {
-        if claimed.len() > MAX_GROUPS {
-            return Err(because("it carries more groups than are kept"));
-        }
-        for group in claimed {
-            match group.as_str() {
-                Some(group) if group.len() <= MAX_GROUP_BYTES => groups.push(group.to_string()),
-                _ => return Err(because("it carries a group that is not a short name")),
-            }
-        }
+    // A provider that has too many groups for the token says so and leaves them
+    // out (Entra ID does); that is the same as a list cut short.
+    if claims["hasgroups"].as_bool() == Some(true) || !claims["_claim_names"]["groups"].is_null() {
+        return Err(because("it leaves its groups out"));
     }
+    let short = |group: &str| {
+        !group.is_empty() && group.len() <= MAX_GROUP_BYTES && !group.chars().any(char::is_control)
+    };
+    let groups = match &claims["groups"] {
+        Value::Null => Vec::new(),
+        Value::String(group) if short(group) => vec![group.clone()],
+        Value::Array(claimed) if claimed.len() <= MAX_GROUPS => claimed
+            .iter()
+            .map(|group| group.as_str().filter(|g| short(g)).map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or(because("it carries a group that is not a short name"))?,
+        _ => return Err(because("its groups are not a list that can be kept")),
+    };
     Ok(Identity {
         subject: subject.to_string(),
         email: email.map(str::to_string),
         groups,
+        groups_claimed: !claims["groups"].is_null(),
     })
 }
 
@@ -717,6 +784,17 @@ mod tests {
         assert!(with(json!(["staff", 7])).is_err());
         assert!(with(json!(["g".repeat(MAX_GROUP_BYTES + 1)])).is_err());
         assert_eq!(with(Value::Null).unwrap().groups.len(), 0);
+        assert_eq!(with(json!("staff")).unwrap().groups, ["staff"]);
+        assert!(with(json!({"staff": true})).is_err());
+        assert!(with(json!(7)).is_err());
+        for (claim, value) in [
+            ("hasgroups", json!(true)),
+            ("_claim_names", json!({"groups": "src1"})),
+        ] {
+            let mut c = claims();
+            c[claim] = value;
+            assert!(check(&signer.token(&c), &keys(&signer)).is_err());
+        }
     }
 
     #[test]
@@ -818,6 +896,7 @@ mod tests {
                 public_url: "https://skeep.example.com".into(),
                 admins: admins.iter().map(|a| (*a).to_string()).collect(),
                 admin_group: group.map(str::to_string),
+                scopes: vec!["openid".into()],
             })
             .unwrap()
         };
@@ -825,6 +904,7 @@ mod tests {
             subject: "u-1".into(),
             email: email.map(str::to_string),
             groups: vec!["staff".into()],
+            groups_claimed: true,
         };
         assert!(oidc(&["u-1"], None).is_admin(&who(None)));
         assert!(oidc(&["a@example.com"], None).is_admin(&who(Some("a@example.com"))));
@@ -837,6 +917,7 @@ mod tests {
             subject: "a@example.com".into(),
             email: None,
             groups: Vec::new(),
+            groups_claimed: true,
         };
         assert!(!oidc(&["a@example.com"], None).is_admin(&posing));
     }

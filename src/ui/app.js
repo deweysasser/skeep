@@ -321,14 +321,15 @@ async function agent(name) {
   const others = known.filter((s) => s.held && !grants.some((g) => g.name === s.name));
   const secretRows = granted.map((s) => el('tr', {},
     el('td', { class: 'mono' }, s.name),
-    el('td', {}, s.held
-      ? methodBoxes(s.grant.methods, (words) => {
+    el('td', {}, me.admin || (s.held && !s.grant.stays)
+      ? [methodBoxes(s.grant.methods, (words) => {
         if (!words.length) {
           $('message').textContent = 'Tick Read or Write, or name a method. To take the secret away, withdraw it.';
           return;
         }
-        setGrants(grants.map((g) => (g.name === s.name ? { name: g.name, methods: expand(words) } : g)));
-      })
+        setGrants(grants.map((g) => (g.name === s.name ? { ...g, methods: expand(words) } : g)));
+      }), me.admin ? staysBox(s.grant.stays, (stays) =>
+        setGrants(grants.map((g) => (g.name === s.name ? { ...g, stays } : g)))) : null]
       : el('span', { class: 'muted' }, `${methods(s.grant.methods)}: granted by an administrator`)),
     el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b, s.grant)))),
     el('td', { class: 'actions' }, el('button', {
@@ -348,13 +349,15 @@ async function agent(name) {
         $('message').textContent = 'Tick Read or Write, or name a method.';
         return;
       }
-      setGrants([...grants, { name: pick, methods: expand(words) }]);
+      const stays = !!e.target.elements.stays && e.target.elements.stays.checked;
+      setGrants([...grants, { name: pick, methods: expand(words), stays }]);
     },
   },
     el('input', { name: 'secret', list: 'grantable', required: true, autocomplete: 'off',
       placeholder: others.length ? `Find a secret (${others.length} more)` : 'No more secrets' }),
     el('datalist', { id: 'grantable' }, others.map((s) => el('option', { value: s.name }))),
     methodBoxes(READ),
+    me.admin ? staysBox(false) : null,
     el('button', { disabled: !others.length }, 'Grant'));
 
   // Network: rules naming this agent can be changed here; the rest are shown so the
@@ -467,15 +470,30 @@ function both(a, b) {
   return a.filter((m) => b.includes(m));
 }
 
+// The box an administrator ticks for a grant that stays whatever the agent's owner
+// holds. Without it a grant is the owner's: they must hold the secret, and it goes
+// when they stop.
+function staysBox(checked, onchange) {
+  return el('label', { class: 'check', title: 'Keep this grant even when the agent\'s owner does not hold the secret' },
+    el('input', {
+      type: 'checkbox', name: 'stays', checked,
+      onchange: onchange ? (e) => onchange(e.target.checked) : null,
+    }), 'Stays');
+}
+
 // A grant is written `name` (every method) or `name:` and the methods.
+// A `!` after it marks a grant an administrator made to stay whatever the agent's
+// owner holds; sent back as it is, it is kept.
 function grantOf(text) {
+  const stays = text.endsWith('!');
+  if (stays) text = text.slice(0, -1);
   const at = text.indexOf(':');
-  if (at < 0) return { name: text, methods: null };
-  return { name: text.slice(0, at), methods: expand(text.slice(at + 1).split(',')) };
+  if (at < 0) return { name: text, methods: null, stays };
+  return { name: text.slice(0, at), methods: expand(text.slice(at + 1).split(',')), stays };
 }
 
 function grantText(g) {
-  return g.methods ? `${g.name}:${g.methods.join(',')}` : g.name;
+  return (g.methods ? `${g.name}:${g.methods.join(',')}` : g.name) + (g.stays ? '!' : '');
 }
 
 // The Read and Write boxes and a field for other methods. The set meant is
@@ -802,7 +820,11 @@ async function users() {
   const put = (u, change) => act(() => api('PUT', 'users/' + encodeURIComponent(u.id), change));
   const rows = people.map((u) => el('tr', {},
     el('td', {}, u.label, u.label === u.id ? null : el('div', { class: 'muted mono' }, u.id)),
-    el('td', {}, u.groups.join(', ')),
+    el('td', {}, u.groups.join(', '), u.groups.length ? el('div', {}, el('button', {
+      title: 'Forget these, so that a sign-in that names no groups is accepted',
+      onclick: () => confirm(`Forget the groups ${u.label} had when they last signed in?`) &&
+        act(() => api('DELETE', 'users/' + encodeURIComponent(u.id) + '/groups')),
+    }, 'Clear')) : null),
     el('td', {}, el('input', {
       type: 'checkbox', checked: u.admitted, onchange: (e) => put(u, { admitted: e.target.checked }),
     })),
@@ -831,9 +853,9 @@ function time(t) {
 }
 
 async function activity() {
-  const all = await api('GET', 'activity?limit=200');
+  const all = await api('GET', 'activity?limit=1000');
   return [
-    el('p', { class: 'muted' }, 'What the proxy has just done, newest first. Kept in memory only.'),
+    el('p', { class: 'muted' }, 'What the proxy has just done, newest first. Only the most recent 500 are kept, in memory.'),
     table(['Time', 'Agent', 'Destination', 'Decision', 'Detail'], all.map((e) => el('tr', {},
       el('td', {}, time(e.time)),
       el('td', { class: 'mono' }, e.agent),
@@ -844,13 +866,30 @@ async function activity() {
 }
 
 async function audit() {
-  const all = await api('GET', 'audit?limit=200');
-  return [table(['Time', 'Who', 'Action', 'Target', 'Detail'], all.map((a) => el('tr', {},
+  const PAGE = 200;
+  const row = (a) => el('tr', {},
     el('td', {}, new Date(a.time).toLocaleString()),
     el('td', {}, a.actor),
     el('td', {}, a.action),
     el('td', { class: 'mono' }, a.target),
-    el('td', { class: 'mono' }, a.detail))))];
+    el('td', { class: 'mono' }, a.detail));
+  let last = await api('GET', `audit?limit=${PAGE}`);
+  const list = table(['Time', 'Who', 'Action', 'Target', 'Detail'], last.map(row));
+  // Everything is reachable: each press brings the next older page.
+  const older = el('button', {
+    onclick: async () => {
+      $('message').textContent = '';
+      try {
+        last = await api('GET', `audit?limit=${PAGE}&before=${last[last.length - 1].id}`);
+        list.querySelector('tbody').append(...last.map(row));
+        older.hidden = last.length < PAGE;
+      } catch (e) {
+        $('message').textContent = e.message;
+      }
+    },
+  }, 'Older');
+  older.hidden = last.length < PAGE;
+  return [list, el('p', {}, older)];
 }
 
 $('login-form').addEventListener('submit', (e) => {

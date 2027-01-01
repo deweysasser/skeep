@@ -48,10 +48,12 @@ all_access = true                # any public address, passed through untouched;
 secrets = ["anthropic", "github"]
 
 # Network rules. A deny rule beats everything; an allow rule opens an endpoint
-# without interception, including private addresses, which all_access never reaches.
+# without interception. A rule for addresses opens private ones, which all_access
+# never reaches. A rule for a name (host = "*.example.org") opens it only where it
+# is public: whoever answers for a name chooses its address.
 [[rule]]
 action = "allow"
-host = "*.lan"                   # or: cidr = "10.0.0.0/8"
+cidr = "10.0.0.0/8"              # or one machine: host = "10.0.0.5"
 ports = [22, 443]                # default is every port
 agents = ["claude"]              # default is every agent
 

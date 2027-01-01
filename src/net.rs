@@ -211,6 +211,16 @@ impl Cidr {
     /// as that IPv4 address.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
+        // An IPv6 range is also about the addresses in it as they are written: a
+        // rule for `::/0` covers `64:ff9b::808:808`, which is judged as IPv4 below.
+        if let (IpAddr::V6(base), IpAddr::V6(raw)) = (self.base, ip) {
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(self.prefix))
+                .unwrap_or(0);
+            if u128::from(base) & mask == u128::from(raw) & mask {
+                return true;
+            }
+        }
         match (self.base, canonical(ip)) {
             (IpAddr::V4(base), IpAddr::V4(ip)) => {
                 let mask = u32::MAX
