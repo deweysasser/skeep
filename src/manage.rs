@@ -865,6 +865,13 @@ impl Manage {
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
+            ("PUT", ["rules", id]) => match id.parse::<i64>() {
+                Ok(id) => parse::<RawRule>(body).and_then(|rule| {
+                    let policy = store.put_rule(who, id, &rule)?;
+                    Ok(self.apply(policy, &json!({ "id": id })))
+                }),
+                Err(_) => Err(Error::NotFound("that rule".into())),
+            },
             ("DELETE", ["rules", id]) => match id.parse::<i64>() {
                 Ok(id) => store
                     .delete_rule(who, id)

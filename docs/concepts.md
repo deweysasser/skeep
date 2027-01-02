@@ -8,7 +8,7 @@
   `*.example.com`), a port, optionally a path and methods, a header, and a format such as `Bearer {secret}`.
 - **Grant**: an agent's use of a secret, optionally for fewer methods than the binding.
 - **Rule**: `allow` or `deny`, for a host name or an address range, optionally for certain ports, agents, users or
-  groups.
+  groups. It can carry a description, which decides nothing and is shown to everyone who is shown the rule.
 - **User**: a person who signs in through OIDC.
 - **The system**: the owner of whatever an API token makes, and of everything from before there were users.
 
@@ -110,6 +110,7 @@ allowed; a WebSocket opened with a secret is closed by any change to the policy.
 
 - A secret has at most 16 bindings; an agent at most 32 secrets. Any number of agents may use one secret.
 - A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules.
-- A secret's value is at most 64 KiB; a binding's path 1024 bytes.
+- A secret's value is at most 64 KiB; a binding's path 1024 bytes. A rule's description is at most 256 bytes, on
+  one line.
 - An agent holds at most half of the proxy's connections (`max_connections`, 1024 by default).
 - A session lasts 12 hours and does not survive a restart. A person has at most 8.

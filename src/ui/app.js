@@ -23,6 +23,8 @@ let tab = 'Agents';
 // The agent whose own screen is open, if any.
 let selected = null;
 let timer = null;
+// The rule open for editing on the Rules tab.
+let editing = null;
 
 function el(tag, props, ...children) {
   const node = document.createElement(tag);
@@ -147,9 +149,11 @@ function ownerSelect(owner, onchange) {
     people.filter((u) => u.admitted || u.id === owner).map((u) => option(u.id, called(u))));
 }
 
-async function show(name) {
+// Shows a tab. `rule` is a rule to open for editing on the Rules tab.
+async function show(name, rule) {
   tab = name;
   selected = null;
+  editing = rule || null;
   clearInterval(timer);
   $('message').textContent = '';
   $('tabs').replaceChildren(...Object.keys(views)
@@ -301,6 +305,8 @@ function ruleFrom(data) {
   const isCidr = /^[0-9a-fA-F:.]+(\/\d+)?$/.test(where) && (where.includes('/') || where.includes(':'));
   const rule = { action: data.get('action'), [isCidr ? 'cidr' : 'host']: where };
   if (data.get('ports')) rule.ports = list(data.get('ports')).map(Number);
+  const description = (data.get('description') || '').trim();
+  if (description) rule.description = description;
   return rule;
 }
 
@@ -396,12 +402,14 @@ async function agent(name) {
     if (r.mine) {
       action = shared.length
         ? el('span', { class: 'muted' }, 'shared: change it under Rules')
-        : el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Remove');
+        : [el('button', { onclick: () => show('Rules', r) }, 'Edit'), ' ',
+          el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Remove')];
     }
     return el('tr', {},
       el('td', { class: r.action }, r.action),
       el('td', { class: 'mono' }, target(r)),
       el('td', { class: 'muted' }, shared.length ? 'also ' + shared.join(', ') : ''),
+      el('td', { class: 'muted' }, r.description || ''),
       el('td', { class: 'actions' }, action));
   });
   const addRule = el('form', {
@@ -416,6 +424,7 @@ async function agent(name) {
     el('select', { name: 'action' }, el('option', {}, 'allow'), el('option', {}, 'deny')),
     el('input', { name: 'target', required: true, placeholder: 'host, *.domain or 10.0.0.0/8' }),
     el('input', { name: 'ports', placeholder: 'ports (any)' }),
+    el('input', { name: 'description', maxlength: 256, placeholder: 'description (optional)' }),
     el('button', {}, 'Add'));
 
   const implied = granted.flatMap((s) => s.bindings.map((b) => el('tr', {},
@@ -447,7 +456,7 @@ async function agent(name) {
     el('p', { class: 'muted' }, me.rules
       ? 'Private addresses always need an allow rule.'
       : 'An administrator decides where your agents may connect.'),
-    mine.length ? table(['', 'Destination', '', ''], ruleRows) : el('p', { class: 'muted' }, 'No rules of its own.'),
+    mine.length ? table(['', 'Destination', '', 'Description', ''], ruleRows) : el('p', { class: 'muted' }, 'No rules of its own.'),
     me.rules ? addRule : null,
     implied.length || inherited.length ? el('details', {},
       el('summary', {}, `Also applies (${implied.length + inherited.length}): from its secrets, and from rules for every agent or for its owner`),
@@ -792,10 +801,18 @@ async function rules() {
     el('td', { class: 'mono' }, r.host || r.cidr),
     el('td', {}, r.ports ? r.ports.join(', ') : 'any'),
     el('td', {}, scope(r)),
+    el('td', {}, r.description || ''),
     me.admin ? el('td', {}, ownerName(r.owner)) : null,
     el('td', { class: 'actions' }, r.mine
-      ? el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Delete')
+      ? [el('button', { onclick: () => { editing = r; redraw(); } }, 'Edit'), ' ',
+        el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Delete')]
       : el('span', { class: 'muted' }, 'set by an administrator'))));
+
+  // The rule being changed, as it is now; gone if someone deleted it meanwhile.
+  const old = editing && all.find((r) => r.id === editing.id && r.mine);
+  editing = old || null;
+  const was = old || {};
+  const choice = (value) => el('option', { selected: was.action === value }, value);
 
   const form = el('form', {
     class: 'add',
@@ -806,34 +823,45 @@ async function rules() {
       if (data.get('agents')) rule.agents = list(data.get('agents'));
       if (data.getAll('user').length) rule.users = data.getAll('user');
       if (data.get('groups')) rule.groups = list(data.get('groups'));
-      act(async () => { await api('POST', 'rules', rule); e.target.reset(); });
+      act(async () => {
+        if (old) await api('PUT', 'rules/' + old.id, rule);
+        else await api('POST', 'rules', rule);
+        editing = null;
+        e.target.reset();
+      });
     },
   },
-    el('h3', {}, 'New rule'),
-    el('label', {}, 'Action', el('select', { name: 'action' },
-      el('option', {}, 'allow'), el('option', {}, 'deny'))),
-    field('Host, *.domain or address range', { name: 'target', required: true, placeholder: '10.0.0.0/8' }),
-    field('Ports (optional)', { name: 'ports', placeholder: '443, 8443' }),
+    el('h3', {}, old ? `Change rule ${old.id}` : 'New rule'),
+    el('label', {}, 'Action', el('select', { name: 'action' }, choice('allow'), choice('deny'))),
+    field('Host, *.domain or address range', {
+      name: 'target', required: true, placeholder: '10.0.0.0/8', value: was.host || was.cidr }),
+    field('Ports (optional)', { name: 'ports', placeholder: '443, 8443', value: (was.ports || []).join(', ') }),
     me.admin
-      ? field('Agents (optional)', { name: 'agents', placeholder: 'every agent' })
-      : field('Your agents', { name: 'agents', required: true, placeholder: 'agent, agent' }),
-    me.admin && people.some((u) => u.admitted)
+      ? field('Agents (optional)', { name: 'agents', placeholder: 'every agent', value: (was.agents || []).join(', ') })
+      : field('Your agents', {
+        name: 'agents', required: true, placeholder: 'agent, agent', value: (was.agents || []).join(', ') }),
+    me.admin && people.some((u) => u.admitted || (was.users || []).includes(u.id))
       ? el('div', { class: 'wide' }, 'Every agent of: ', el('span', { class: 'checks' },
-        people.filter((u) => u.admitted).map((u) => el('label', {},
-          el('input', { type: 'checkbox', name: 'user', value: u.id }), called(u)))))
+        people.filter((u) => u.admitted || (was.users || []).includes(u.id)).map((u) => el('label', {},
+          el('input', { type: 'checkbox', name: 'user', value: u.id, checked: (was.users || []).includes(u.id) }),
+          called(u)))))
       : null,
     me.admin
       ? el('label', { class: 'wide' }, 'Every agent of these groups (optional)',
-        el('input', { name: 'groups', autocomplete: 'off',
+        el('input', { name: 'groups', autocomplete: 'off', value: (was.groups || []).join(', '),
           placeholder: 'groups from the sign-in provider, with commas between' }))
       : null,
-    el('div', {}, el('button', {}, 'Add rule')),
+    el('label', { class: 'wide' }, 'Description (optional)',
+      el('input', { name: 'description', maxlength: 256, value: was.description,
+        placeholder: 'what this rule is for' })),
+    el('div', {}, el('button', {}, old ? 'Save rule' : 'Add rule'), old ? ' ' : null,
+      old ? el('button', { type: 'button', onclick: () => { editing = null; redraw(); } }, 'Cancel') : null),
     el('p', { class: 'wide muted' },
       'A deny rule beats everything. An allow rule passes the connection through untouched, ' +
       'and is how a private address is opened. A user\'s own secret reaches a private address only ' +
       'when an allow rule covers that user or agent.'));
 
-  const head = ['Id', 'Action', 'Target', 'Ports', 'Agents', me.admin ? 'Made by' : null, ''];
+  const head = ['Id', 'Action', 'Target', 'Ports', 'Agents', 'Description', me.admin ? 'Made by' : null, ''];
   return [
     byDefault,
     table(head.filter((h) => h != null), rows),

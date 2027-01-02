@@ -54,6 +54,7 @@ action = "allow"
 host = "*.lan"                   # or: cidr = "10.0.0.0/8"
 ports = [22, 443]                # default is every port
 agents = ["claude"]              # default is every agent
+description = "machines at home" # optional; decides nothing
 
 [[rule]]
 action = "deny"

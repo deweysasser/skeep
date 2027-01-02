@@ -881,6 +881,48 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     let (_, activity) = manage(&base, admin, Method::GET, "activity", None).await;
     assert!(activity.to_string().contains("with api-key"), "{activity}");
 
+    // A rule is changed in place and keeps its id; its description comes back.
+    let (_, made) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "rules",
+        Some(json!({ "action": "deny", "host": "old.example" })),
+    )
+    .await;
+    let id = made["id"].as_i64().unwrap();
+    let changed =
+        json!({ "action": "deny", "host": "new.example", "description": "no longer ours" });
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        &format!("rules/{id}"),
+        Some(changed),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, rules) = manage(&base, admin, Method::GET, "rules", None).await;
+    let rule = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap();
+    assert_eq!(rule["host"], "new.example");
+    assert_eq!(rule["description"], "no longer ours");
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "rules/999999",
+        Some(json!({ "action": "deny", "host": "new.example" })),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = manage(&base, None, Method::PUT, &format!("rules/{id}"), None).await;
+    assert_eq!(status, 401);
+
     // Deleting the agent closes a passthrough tunnel it already has open.
     let other = Upstream::start(false).await;
     let target = format!("127.0.0.1:{}", other.port());

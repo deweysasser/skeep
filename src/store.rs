@@ -761,74 +761,40 @@ impl Store {
     pub fn add_rule(&mut self, who: &Who, rule: &RawRule) -> Result<(i64, Policy), Error> {
         let detail = to_json(rule)?;
         self.change(who, "add rule", "", &detail, |tx, _| {
-            // A list with nothing in it is not "nobody": it would be kept as a rule
-            // that names no one, and such a rule is for everyone.
-            if rule.agents.as_ref().is_some_and(Vec::is_empty) {
-                return Err(Error::Invalid(
-                    "agents must not be empty; leave it out".into(),
-                ));
-            }
-            let count = |list: &Option<Vec<String>>| list.as_ref().map_or(0, Vec::len);
-            if count(&rule.agents).max(count(&rule.users)) > MAX_RULE_NAMES {
-                return Err(Error::Invalid("the rule names too many".into()));
-            }
             within_quota(tx, who, "rule")?;
-            if let Some(users) = &rule.users {
-                who.admin_only("make a rule for users")?;
-                if users.is_empty() {
-                    return Err(Error::Invalid(
-                        "users must not be empty; leave it out".into(),
-                    ));
-                }
-                for user in users {
-                    if !user_exists(tx, user)? {
-                        return Err(Error::Invalid(format!("there is no user {user:?}")));
-                    }
-                }
-            }
-            if let Some(groups) = &rule.groups {
-                who.admin_only("make a rule for groups")?;
-                if groups.is_empty() || groups.len() > MAX_GROUPS {
-                    return Err(Error::Invalid(
-                        "groups must name at least one group, and not too many".into(),
-                    ));
-                }
-                if groups
-                    .iter()
-                    .any(|g| g.is_empty() || g.len() > 128 || g.chars().any(char::is_control))
-                {
-                    return Err(Error::Invalid(
-                        "a group is 1 to 128 bytes with no control characters".into(),
-                    ));
-                }
-            }
-            if !who.is_admin() {
-                // A user's rule is about that user's agents and no others. A rule
-                // that names no agent would be about every agent.
-                may_define_rules(tx, who)?;
-                let named = rule.agents.as_deref().unwrap_or_default();
-                if named.is_empty() {
-                    return Err(Error::Forbidden(
-                        "only an administrator may make a rule for every agent".into(),
-                    ));
-                }
-                for agent in named {
-                    own_agent(tx, who, agent)?;
-                }
-            }
-            // A rule is its maker's only when it is about their own agents and
-            // nothing else. Any other is the system's, so that it does not go,
-            // a deny rule least of all, when the administrator who made it does.
-            let mut own = rule.users.is_none() && rule.groups.is_none() && rule.agents.is_some();
-            for agent in rule.agents.as_deref().unwrap_or_default() {
-                own &= matches!(owner_of(tx, "agent", agent)?, Some(Owner(o)) if o == who.user);
-            }
+            may_make_rule(tx, who, rule)?;
+            let owner = rule_owner(tx, who.user.as_deref(), rule)?;
             tx.execute(
                 "INSERT INTO rule (spec, owner) VALUES (?1, ?2)",
-                params![detail, who.user.as_ref().filter(|_| own)],
+                params![detail, owner],
             )?;
             Ok(tx.last_insert_rowid())
         })
+    }
+
+    /// Replaces a network rule, which keeps its id. Whoever may delete the rule
+    /// and may make the new one may do this.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn put_rule(&mut self, who: &Who, id: i64, rule: &RawRule) -> Result<Policy, Error> {
+        let detail = to_json(rule)?;
+        let target = id.to_string();
+        let ((), policy) = self.change(who, "change rule", &target, &detail, |tx, _| {
+            let owner = rule_to_change(tx, who, id, "change")?;
+            may_make_rule(tx, who, rule)?;
+            // A user's rule an administrator corrects stays that user's, as long
+            // as it is still about their agents alone.
+            let keeper = owner.or_else(|| who.user.clone());
+            let owner = rule_owner(tx, keeper.as_deref(), rule)?;
+            tx.execute(
+                "UPDATE rule SET spec = ?1, owner = ?2 WHERE id = ?3",
+                params![detail, owner, id],
+            )?;
+            Ok(())
+        })?;
+        Ok(policy)
     }
 
     /// Deletes a network rule.
@@ -839,22 +805,7 @@ impl Store {
     pub fn delete_rule(&mut self, who: &Who, id: i64) -> Result<Policy, Error> {
         let target = id.to_string();
         let ((), policy) = self.change(who, "delete rule", &target, "", |tx, _| {
-            let owner: Option<Owner> = tx
-                .query_row("SELECT owner FROM rule WHERE id = ?1", params![id], |r| {
-                    r.get(0).map(Owner)
-                })
-                .optional()?;
-            match owner {
-                Some(Owner(owner)) if who.owns(owner.as_deref()) => {}
-                // Rules for every agent are shown to users; those are the only
-                // rules whose number a user is told is real and not theirs.
-                Some(Owner(None)) if everyones(tx, id)? => {
-                    return Err(Error::Forbidden(format!(
-                        "rule {id} is not yours to delete"
-                    )));
-                }
-                _ => return Err(Error::NotFound(format!("rule {id}"))),
-            }
+            rule_to_change(tx, who, id, "delete")?;
             tx.execute("DELETE FROM rule WHERE id = ?1", params![id])?;
             Ok(())
         })?;
@@ -1793,6 +1744,106 @@ fn within_quota(db: &Connection, who: &Who, table: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether the caller may make this rule, or make a rule into it.
+fn may_make_rule(tx: &Transaction<'_>, who: &Who, rule: &RawRule) -> Result<(), Error> {
+    // A list with nothing in it is not "nobody": it would be kept as a rule
+    // that names no one, and such a rule is for everyone.
+    if rule.agents.as_ref().is_some_and(Vec::is_empty) {
+        return Err(Error::Invalid(
+            "agents must not be empty; leave it out".into(),
+        ));
+    }
+    let count = |list: &Option<Vec<String>>| list.as_ref().map_or(0, Vec::len);
+    if count(&rule.agents).max(count(&rule.users)) > MAX_RULE_NAMES {
+        return Err(Error::Invalid("the rule names too many".into()));
+    }
+    if let Some(users) = &rule.users {
+        who.admin_only("make a rule for users")?;
+        if users.is_empty() {
+            return Err(Error::Invalid(
+                "users must not be empty; leave it out".into(),
+            ));
+        }
+        for user in users {
+            if !user_exists(tx, user)? {
+                return Err(Error::Invalid(format!("there is no user {user:?}")));
+            }
+        }
+    }
+    if let Some(groups) = &rule.groups {
+        who.admin_only("make a rule for groups")?;
+        if groups.is_empty() || groups.len() > MAX_GROUPS {
+            return Err(Error::Invalid(
+                "groups must name at least one group, and not too many".into(),
+            ));
+        }
+        if groups
+            .iter()
+            .any(|g| g.is_empty() || g.len() > 128 || g.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid(
+                "a group is 1 to 128 bytes with no control characters".into(),
+            ));
+        }
+    }
+    if !who.is_admin() {
+        // A user's rule is about that user's agents and no others. A rule
+        // that names no agent would be about every agent.
+        may_define_rules(tx, who)?;
+        let named = rule.agents.as_deref().unwrap_or_default();
+        if named.is_empty() {
+            return Err(Error::Forbidden(
+                "only an administrator may make a rule for every agent".into(),
+            ));
+        }
+        for agent in named {
+            own_agent(tx, who, agent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whose a rule is. It is `maker`'s only when it is about their own agents and
+/// nothing else. Any other is the system's, so that it does not go, a deny rule
+/// least of all, when the administrator who made it does.
+fn rule_owner(
+    tx: &Transaction<'_>,
+    maker: Option<&str>,
+    rule: &RawRule,
+) -> Result<Option<String>, Error> {
+    let Some(maker) = maker else {
+        return Ok(None);
+    };
+    let mut own = rule.users.is_none() && rule.groups.is_none() && rule.agents.is_some();
+    for agent in rule.agents.as_deref().unwrap_or_default() {
+        own &= matches!(owner_of(tx, "agent", agent)?, Some(Owner(Some(o))) if o == maker);
+    }
+    Ok(own.then(|| maker.to_string()))
+}
+
+/// The owner of a rule the caller may change or delete; refuses any other rule.
+fn rule_to_change(
+    tx: &Transaction<'_>,
+    who: &Who,
+    id: i64,
+    verb: &str,
+) -> Result<Option<String>, Error> {
+    let owner: Option<Owner> = tx
+        .query_row("SELECT owner FROM rule WHERE id = ?1", params![id], |r| {
+            r.get(0).map(Owner)
+        })
+        .optional()?;
+    match owner {
+        Some(Owner(owner)) if who.owns(owner.as_deref()) => Ok(owner),
+        // Rules for every agent are shown to users; those are the only
+        // rules whose number a user is told is real and not theirs.
+        Some(Owner(None)) if everyones(tx, id)? => Err(Error::Forbidden(format!(
+            "rule {id} is not yours to {verb}"
+        ))),
+        _ => Err(Error::NotFound(format!("rule {id}"))),
+    }
+}
+
 /// Whether a rule is for every agent, which is what makes it one every user sees.
 fn everyones(db: &Connection, id: i64) -> Result<bool, Error> {
     let spec: String = db.query_row("SELECT spec FROM rule WHERE id = ?1", params![id], |r| {
@@ -2369,6 +2420,7 @@ mod tests {
             .create_agent(&sys(), "other", Access::No, &[])
             .unwrap();
         let rule = |agents: &[&str]| RawRule {
+            description: None,
             action: crate::config::RawAction::Allow,
             host: Some("a.com".into()),
             cidr: None,
@@ -2731,6 +2783,7 @@ mod tests {
     fn network_access_is_for_users_who_are_allowed_it() {
         let (dir, mut store, ann, _bob) = peopled("users-rules");
         let rule = |agents: Option<&[&str]>| RawRule {
+            description: None,
             action: crate::config::RawAction::Allow,
             host: Some("a.com".into()),
             cidr: None,
@@ -2819,6 +2872,7 @@ mod tests {
         }
         // Nor is a rule of one's own, without leave to make them.
         let rule = RawRule {
+            description: None,
             action: crate::config::RawAction::Allow,
             host: Some("ha.example.org".into()),
             cidr: None,
@@ -2832,6 +2886,7 @@ mod tests {
             Err(Error::Forbidden(_))
         ));
         let for_residents = RawRule {
+            description: None,
             agents: None,
             groups: Some(vec!["residents".into()]),
             ..rule
@@ -2871,6 +2926,7 @@ mod tests {
         assert!(!reaches(&policy, "ann-bot", lan));
 
         let rule = |users: Option<&[&str]>| RawRule {
+            description: None,
             action: crate::config::RawAction::Allow,
             host: None,
             cidr: Some("10.0.0.5/32".into()),
@@ -2880,6 +2936,7 @@ mod tests {
             groups: None,
         };
         let for_group = |group: &str| RawRule {
+            description: None,
             users: None,
             groups: Some(vec![group.to_string()]),
             ..rule(None)
@@ -2965,6 +3022,7 @@ mod tests {
             )
         };
         let rule = |action, agents: Option<&[&str]>, groups: Option<&[&str]>| RawRule {
+            description: None,
             action,
             host: None,
             cidr: Some("10.0.0.5/32".into()),
@@ -3113,6 +3171,148 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_is_changed_by_whoever_may_delete_it_and_make_the_new_one() {
+        let (dir, mut store, ann, bob) = peopled("rule-edit");
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store.update_user(&sys(), "bob", None, Some(true)).unwrap();
+        let rule = |host: &str, agents: Option<&[&str]>, description: Option<&str>| RawRule {
+            description: description.map(str::to_string),
+            action: RawAction::Allow,
+            host: Some(host.into()),
+            cidr: None,
+            ports: Some(vec![443]),
+            agents: agents.map(|a| a.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
+        };
+        let only = |store: &Store, id: i64| {
+            let mut all = store.rules(&sys()).unwrap();
+            all.retain(|r| r.id == id);
+            all.pop().unwrap()
+        };
+        let (hers, _) = store
+            .add_rule(&ann, &rule("a.example", Some(&["ann-bot"]), None))
+            .unwrap();
+        let (everyones, _) = store
+            .add_rule(&sys(), &rule("all.example", None, Some("for all")))
+            .unwrap();
+        let (for_bob, _) = store
+            .add_rule(&sys(), &rule("b.example", Some(&["bob-bot"]), None))
+            .unwrap();
+
+        // She changes her own rule. It keeps its id, and the policy follows.
+        let host = crate::net::Host::parse("new.example").unwrap();
+        let public: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        let policy = store
+            .put_rule(
+                &ann,
+                hers,
+                &rule("new.example", Some(&["ann-bot"]), Some("the new place")),
+            )
+            .unwrap();
+        let bot = policy.agent("ann-bot").unwrap();
+        assert!(!matches!(
+            policy.decide(&bot, &host, public, 443),
+            crate::policy::Decision::Deny(_)
+        ));
+        let now = only(&store, hers);
+        assert_eq!(now.rule.host.as_deref(), Some("new.example"));
+        assert_eq!(now.rule.description.as_deref(), Some("the new place"));
+        assert_eq!(now.owner.as_deref(), Some("ann"));
+        assert_eq!(store.rules(&sys()).unwrap().len(), 3);
+
+        // She cannot make it a rule about someone else's agent, or about everyone.
+        for wider in [Some(&["ann-bot", "bob-bot"][..]), None] {
+            assert!(matches!(
+                store.put_rule(&ann, hers, &rule("new.example", wider, None)),
+                Err(Error::Forbidden(_) | Error::NotFound(_))
+            ));
+        }
+        // Nor change a rule that is not hers: one for everyone she is shown and
+        // told so, any other does not exist for her.
+        assert!(matches!(
+            store.put_rule(
+                &ann,
+                everyones,
+                &rule("x.example", Some(&["ann-bot"]), None)
+            ),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.put_rule(&ann, for_bob, &rule("x.example", Some(&["ann-bot"]), None)),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            store.put_rule(&bob, hers, &rule("x.example", Some(&["bob-bot"]), None)),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            store.put_rule(&sys(), 9999, &rule("x.example", None, None)),
+            Err(Error::NotFound(_))
+        ));
+        // Nothing of that changed anything.
+        assert_eq!(only(&store, hers).rule.host.as_deref(), Some("new.example"));
+        assert_eq!(
+            only(&store, everyones).rule.description.as_deref(),
+            Some("for all")
+        );
+        assert_eq!(
+            only(&store, for_bob).rule.host.as_deref(),
+            Some("b.example")
+        );
+
+        // An administrator's correction leaves her rule hers; widened, it is the system's.
+        store
+            .put_rule(
+                &sys(),
+                hers,
+                &rule("fixed.example", Some(&["ann-bot"]), None),
+            )
+            .unwrap();
+        assert_eq!(only(&store, hers).owner.as_deref(), Some("ann"));
+        assert_eq!(only(&store, hers).rule.description, None);
+        store
+            .put_rule(&sys(), hers, &rule("fixed.example", None, None))
+            .unwrap();
+        assert_eq!(only(&store, hers).owner, None);
+        assert!(matches!(
+            store.put_rule(&ann, hers, &rule("a.example", Some(&["ann-bot"]), None)),
+            Err(Error::Forbidden(_))
+        ));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_description_is_short_and_on_one_line() {
+        let dir = temp("rule-description");
+        let mut store = Store::open(&dir).unwrap();
+        let rule = |description: &str| RawRule {
+            description: Some(description.into()),
+            action: RawAction::Allow,
+            host: Some("all.example".into()),
+            cidr: None,
+            ports: None,
+            agents: None,
+            users: None,
+            groups: None,
+        };
+        let (id, _) = store.add_rule(&sys(), &rule("for all")).unwrap();
+        for bad in ["", "two\nlines", &"x".repeat(257)] {
+            assert!(store.put_rule(&sys(), id, &rule(bad)).is_err(), "{bad:?}");
+            assert!(store.add_rule(&sys(), &rule(bad)).is_err(), "{bad:?}");
+        }
+        // A change that is refused changes nothing.
+        let all = store.rules(&sys()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].rule.description.as_deref(), Some("for all"));
+        store.put_rule(&sys(), id, &rule(&"x".repeat(256))).unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rules_for_others_outlast_their_maker_and_deny_rules_bind_everyone() {
         let (dir, mut store, _ann, _bob) = peopled("users-rule-owners");
         let admin = Who::user("user:root", "root", true);
@@ -3129,6 +3329,7 @@ mod tests {
             )
         };
         let rule = |action, agents: Option<&[&str]>, groups: Option<&[&str]>| RawRule {
+            description: None,
             action,
             host: None,
             cidr: Some("10.0.0.5/32".into()),
@@ -3267,6 +3468,7 @@ mod tests {
             )
             .unwrap();
         let rule = RawRule {
+            description: None,
             action: RawAction::Allow,
             host: None,
             cidr: Some("10.0.0.0/8".into()),
@@ -3278,6 +3480,7 @@ mod tests {
         store.add_rule(&root, &rule).unwrap();
         // An empty list of agents is refused, not kept as a rule for everyone.
         let empty = RawRule {
+            description: None,
             agents: Some(vec![]),
             users: Some(vec!["ann".into()]),
             ..rule.clone()
@@ -3299,6 +3502,7 @@ mod tests {
     fn deleting_an_agent_does_not_delete_what_an_administrator_ruled_about_it() {
         let (dir, mut store, _ann, bob) = peopled("users-delete-ruled");
         let deny = RawRule {
+            description: None,
             action: crate::config::RawAction::Deny,
             host: Some("x.example".into()),
             cidr: None,
@@ -3354,6 +3558,7 @@ mod tests {
     fn a_rule_is_spoken_of_by_the_id_it_is_deleted_by() {
         let (dir, mut store, _ann, _bob) = peopled("rule-ids");
         let deny = |host: &str| RawRule {
+            description: None,
             action: crate::config::RawAction::Deny,
             host: Some(host.into()),
             cidr: None,
@@ -3445,6 +3650,7 @@ mod tests {
         assert!(why.contains("bob-bot"), "{why}");
         // A rule about others has no number a user can learn; one for everyone does.
         let rule = |agents: Option<Vec<String>>| RawRule {
+            description: None,
             action: RawAction::Deny,
             host: Some("x.com".into()),
             cidr: None,
@@ -3565,6 +3771,7 @@ mod tests {
             .create_agent(&sys(), "bot", Access::Yes, &["one".into()])
             .unwrap();
         let rule = RawRule {
+            description: None,
             action: RawAction::Deny,
             host: Some("x.com".into()),
             cidr: None,
@@ -3576,6 +3783,7 @@ mod tests {
         store.add_rule(&sys(), &rule).unwrap();
         // A rule must name agents that exist.
         let ghost = RawRule {
+            description: None,
             agents: Some(vec!["ghost".into()]),
             ..rule
         };

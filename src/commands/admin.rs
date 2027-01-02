@@ -202,6 +202,50 @@ pub struct RuleArgs {
     pub command: RuleCommand,
 }
 
+/// What to change of a rule.
+#[derive(Debug, Clone, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RuleEdit {
+    /// The rule's id, from `rule list`.
+    pub id: i64,
+    /// `allow` or `deny`.
+    #[arg(long, value_parser = ["allow", "deny"])]
+    pub action: Option<String>,
+    /// A host (`intranet.example`, `*.example.com`) or an address range (`10.0.0.0/8`).
+    #[arg(long, value_name = "TARGET")]
+    pub target: Option<String>,
+    /// Only these ports, in place of the ones it has; repeat for more.
+    #[arg(long = "port", value_name = "PORT", conflicts_with = "any_port")]
+    pub ports: Vec<u16>,
+    /// Every port.
+    #[arg(long)]
+    pub any_port: bool,
+    /// Only these agents, in place of the ones it names; repeat for more.
+    #[arg(long = "agent", value_name = "NAME", conflicts_with = "no_agents")]
+    pub agents: Vec<String>,
+    /// Name no agent.
+    #[arg(long)]
+    pub no_agents: bool,
+    /// Every agent of these users, in place of the ones it names; repeat for more.
+    #[arg(long = "user", value_name = "ID", conflicts_with = "no_users")]
+    pub users: Vec<String>,
+    /// Name no user.
+    #[arg(long)]
+    pub no_users: bool,
+    /// Every agent of whoever is in these groups, in place of the ones it names; repeat for more.
+    #[arg(long = "group", value_name = "GROUP", conflicts_with = "no_groups")]
+    pub groups: Vec<String>,
+    /// Name no group.
+    #[arg(long)]
+    pub no_groups: bool,
+    /// What the rule is for.
+    #[arg(long, value_name = "TEXT", conflicts_with = "no_description")]
+    pub description: Option<String>,
+    /// Take the description away.
+    #[arg(long)]
+    pub no_description: bool,
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum RuleCommand {
     /// List rules.
@@ -225,7 +269,12 @@ pub enum RuleCommand {
         /// Every agent of whoever is in this group; repeat for more.
         #[arg(long = "group", value_name = "GROUP")]
         groups: Vec<String>,
+        /// What the rule is for.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
     },
+    /// Change a rule. What is not given stays as it is.
+    Edit(RuleEdit),
     /// Delete a rule by its id.
     Rm { id: i64 },
     /// Show or set what an agent may reach when it does not say: `allow` is any public
@@ -502,6 +551,100 @@ fn shared_with(secret: &Value) -> String {
 }
 
 /// Whom a rule is for, in words.
+/// Prints the rules as a table.
+fn list_rules(out: &mut dyn Write, rules: &Value) -> std::io::Result<()> {
+    let or = |v: &Value, all: &str| {
+        if v.is_null() {
+            all.to_string()
+        } else {
+            text(v)
+        }
+    };
+    let rows = rows(rules, |r| {
+        vec![
+            text(&r["id"]),
+            text(&r["action"]),
+            format!("{}{}", text(&r["host"]), text(&r["cidr"])),
+            or(&r["ports"], "any"),
+            rule_scope(r),
+            text(&r["description"]),
+        ]
+    });
+    table(
+        out,
+        &["ID", "ACTION", "TARGET", "PORTS", "FOR", "DESCRIPTION"],
+        &rows,
+    )
+}
+
+/// The field a rule's target goes in: an address or a range is a cidr rule,
+/// anything else is a host name.
+fn target_key(target: &str) -> &'static str {
+    if target.contains('/') || target.parse::<std::net::IpAddr>().is_ok() {
+        "cidr"
+    } else {
+        "host"
+    }
+}
+
+impl RuleEdit {
+    /// Makes a rule as the API listed it into the rule to put in its place.
+    fn apply(&self, rule: &mut Value) {
+        let Some(fields) = rule.as_object_mut() else {
+            return;
+        };
+        // What the list adds to a rule and the API does not take back.
+        for shown in ["id", "owner", "mine"] {
+            fields.remove(shown);
+        }
+        if let Some(action) = &self.action {
+            fields.insert("action".into(), json!(action));
+        }
+        if let Some(target) = &self.target {
+            fields.remove("host");
+            fields.remove("cidr");
+            fields.insert(target_key(target).into(), json!(target));
+        }
+        let mut list = |key: &str, none: bool, given: Value, empty: bool| {
+            if none {
+                fields.remove(key);
+            } else if !empty {
+                fields.insert(key.into(), given);
+            }
+        };
+        list(
+            "ports",
+            self.any_port,
+            json!(self.ports),
+            self.ports.is_empty(),
+        );
+        list(
+            "agents",
+            self.no_agents,
+            json!(self.agents),
+            self.agents.is_empty(),
+        );
+        list(
+            "users",
+            self.no_users,
+            json!(self.users),
+            self.users.is_empty(),
+        );
+        list(
+            "groups",
+            self.no_groups,
+            json!(self.groups),
+            self.groups.is_empty(),
+        );
+        list(
+            "description",
+            self.no_description,
+            json!(self.description),
+            self.description.is_none(),
+        );
+    }
+}
+
 fn rule_scope(rule: &Value) -> String {
     let list = |key: &str, what: &str| {
         rule[key]
@@ -813,25 +956,7 @@ impl RuleArgs {
         match &self.command {
             RuleCommand::List => {
                 let answer = api.call(Method::GET, "rules", None).await?;
-                show(ctx, api, &answer, |out, r| {
-                    let rows = rows(r, |r| {
-                        let or = |v: &Value, all: &str| {
-                            if v.is_null() {
-                                all.to_string()
-                            } else {
-                                text(v)
-                            }
-                        };
-                        vec![
-                            text(&r["id"]),
-                            text(&r["action"]),
-                            format!("{}{}", text(&r["host"]), text(&r["cidr"])),
-                            or(&r["ports"], "any"),
-                            rule_scope(r),
-                        ]
-                    });
-                    table(out, &["ID", "ACTION", "TARGET", "PORTS", "FOR"], &rows)
-                })
+                show(ctx, api, &answer, list_rules)
             }
             RuleCommand::Add {
                 action,
@@ -840,11 +965,13 @@ impl RuleArgs {
                 agents,
                 users,
                 groups,
+                description,
             } => {
-                // An address or a range is a cidr rule; anything else is a host name.
-                let is_range = target.contains('/') || target.parse::<std::net::IpAddr>().is_ok();
                 let mut rule = json!({ "action": action });
-                rule[if is_range { "cidr" } else { "host" }] = json!(target);
+                rule[target_key(target)] = json!(target);
+                if let Some(description) = description {
+                    rule["description"] = json!(description);
+                }
                 if !ports.is_empty() {
                     rule["ports"] = json!(ports);
                 }
@@ -860,6 +987,22 @@ impl RuleArgs {
                 let answer = api.call(Method::POST, "rules", Some(rule)).await?;
                 show(ctx, api, &answer, |out, r| {
                     writeln!(out, "added rule {}", r["id"])
+                })
+            }
+            RuleCommand::Edit(edit) => {
+                let all = api.call(Method::GET, "rules", None).await?;
+                let mut rule = all
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|r| r["id"] == json!(edit.id))
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("there is no rule {}", edit.id))?;
+                edit.apply(&mut rule);
+                let path = format!("rules/{}", edit.id);
+                let answer = api.call(Method::PUT, &path, Some(rule)).await?;
+                show(ctx, api, &answer, |out, r| {
+                    writeln!(out, "changed rule {}", r["id"])
                 })
             }
             RuleCommand::Default { action } => {

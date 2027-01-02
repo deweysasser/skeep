@@ -79,13 +79,18 @@ the proxy listens on, which is no use to an agent when that is `0.0.0.0`.
 
 ```bash
 skeep rule list
-skeep rule add allow|deny TARGET [--port N]... [--agent NAME]... [--user ID]... [--group G]...
+skeep rule add allow|deny TARGET [--port N]... [--agent NAME]... [--user ID]... [--group G]... [--description TEXT]
+skeep rule edit ID [--action allow|deny] [--target TARGET] [--port N]... [--agent NAME]... [--user ID]...
+                   [--group G]... [--description TEXT]
 skeep rule rm ID
 skeep rule default [allow|deny]      # what an agent may reach when it does not say
 ```
 
 `TARGET` is a host (`intranet.example`, `*.example.com`), an address or a range (`10.0.0.0/8`). With no
 `--agent`, `--user` or `--group` the rule is for every agent.
+
+`rule edit` changes what is given and keeps the rest; the rule keeps its id. A list that is given replaces the one
+the rule has. `--any-port`, `--no-agents`, `--no-users`, `--no-groups` and `--no-description` take a part away.
 
 ### Users
 
