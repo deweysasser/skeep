@@ -79,7 +79,7 @@ skeep provisioner rm NAME
 
 A provisioner token is an API token for a program that makes clones. It may clone the templates it is given, list
 and delete those clones and replace their tokens, and nothing else; [the API page](api.md#provisioner-tokens) has
-its routes. Only an administrator manages them.
+its routes. Only an administrator manages them, here or on the Settings page of the UI.
 `--secret` on `set` replaces the whole set of grants.
 
 ### Settings
