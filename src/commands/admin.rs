@@ -131,6 +131,10 @@ pub enum AgentCommand {
         #[arg(long, value_name = "SECONDS")]
         expires_in: Option<i64>,
     },
+    /// Make a clone an agent in its own right, as if it had been a copy. It keeps
+    /// its name and token, takes its template's access, grants and rules as they
+    /// are now, and no longer expires or follows the template.
+    Detach { name: String },
     /// Replace an agent's token. The old one stops working.
     Token { name: String },
     /// Give an agent to a user, by their id from `user list`, or to `system`.
@@ -856,6 +860,14 @@ fn agent_row(a: &Value) -> Vec<String> {
     ]
 }
 
+/// A body with the parts that were not given left out, not sent as null.
+fn given(mut body: Value) -> Value {
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    body
+}
+
 impl AgentArgs {
     async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
         use reqwest::Method;
@@ -928,13 +940,14 @@ impl AgentArgs {
                 expires_in,
             } => {
                 let path = format!("{}/clones", ApiArgs::named("agents", template)?);
-                // A part that is not given is left out, not sent as null.
-                let mut body = json!({ "suffix": suffix, "expires_in": expires_in });
-                if let Some(fields) = body.as_object_mut() {
-                    fields.retain(|_, value| !value.is_null());
-                }
+                let body = given(json!({ "suffix": suffix, "expires_in": expires_in }));
                 let answer = api.call(Method::POST, &path, Some(body)).await?;
                 show(ctx, api, &answer, |out, c| credentials(out, api, c))
+            }
+            AgentCommand::Detach { name } => {
+                let path = format!("{}/detach", ApiArgs::named("agents", name)?);
+                let answer = api.call(Method::POST, &path, None).await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "detached {name}"))
             }
             AgentCommand::Token { name } => {
                 let path = format!("{}/token", ApiArgs::named("agents", name)?);
@@ -1434,6 +1447,10 @@ mod tests {
             Ok(AgentCommand::Copy { from, name }) if from == "dev" && name == "dev2"
         ));
         assert!(agent(&["x", "copy", "dev"]).is_err());
+        assert!(matches!(
+            agent(&["x", "detach", "dev-s1"]),
+            Ok(AgentCommand::Detach { name }) if name == "dev-s1"
+        ));
 
         let provisioner = |line: &[&str]| Provisioners::try_parse_from(line).map(|p| p.command);
         assert!(matches!(

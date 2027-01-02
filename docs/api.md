@@ -39,6 +39,7 @@ curl -H "Authorization: Bearer $T" -X POST $A/agents -d '{"name":"claude","secre
 | `POST agents` | `name`, `access`, `secrets` | `201` with `name`, `token`, `proxy`, `ca` |
 | `PUT agents/{name}` | `access`, `secrets` | what is left out is kept |
 | `PUT agents/{name}/owner` | `owner` | |
+| `POST agents/{name}/detach` | | makes a clone an agent of its own, as if it had been a copy of its template: it keeps its name and token, takes the template's owner, access, grants and rules as they are, and no longer expires. Whoever may copy the template may |
 | `POST agents/{name}/copy` | `name` (of the new agent) | `201` as `POST agents`, for an agent that starts with `{name}`'s owner, access, grants and rules |
 | `POST agents/{template}/clones` | `suffix`, `expires_in` (seconds); both may be left out, and so may the body | `201` as `POST agents`, for a clone named `{template}-{suffix}` |
 | `GET provisioners` | | each with its `name` and `templates`; administrators only, as are the three below |

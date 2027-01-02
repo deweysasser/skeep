@@ -57,6 +57,7 @@ skeep agent add NAME [--all-access] [--secret GRANT]...      # prints the token,
 skeep agent set NAME [--all-access yes|no|default] [--secret GRANT]... [--no-secrets]
 skeep agent copy FROM NAME                                   # starts as FROM, separate after; prints its token
 skeep agent clone TEMPLATE [SUFFIX] [--expires-in SECONDS]   # TEMPLATE-SUFFIX; prints its token, once
+skeep agent detach NAME                                      # a clone becomes an agent of its own, same token
 skeep agent token NAME                                       # replaces the token
 skeep agent owner NAME ID|system
 skeep agent rm NAME
@@ -69,7 +70,8 @@ A `GRANT` is `NAME` (every method), `NAME:read`, `NAME:write`, `NAME:GET,POST` o
 A copy starts with the owner, access and grants of the agent it is made from, and joins every rule that names
 that agent. After that the two are changed separately. A user copies an agent of their own unless an
 administrator set up part of it (a grant that stays, or a rule of the administrator's that names it); then an
-administrator copies it.
+administrator copies it. `detach` makes a clone into such a copy where it stands, keeping its name and token,
+and is allowed to the same people.
 
 A clone has a name and a token of its own. Everything else is its template's: `agent set` and `agent owner` refuse
 a clone, and no rule names one. `agent list` shows it with its template's access and grants. With no `SUFFIX` it

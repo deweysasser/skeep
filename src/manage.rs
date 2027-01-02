@@ -965,6 +965,10 @@ impl Manage {
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
+            // The same agent with the same token: what it did stays on its name.
+            ("POST", ["agents", name, "detach"]) => store
+                .detach_agent(who, name)
+                .map(|policy| self.apply(policy, &json!({ "name": name }))),
             (_, ["provisioners", ..]) => self.provisioners(store, who, method, &parts, body),
             ("POST", ["agents", name, "token"]) => store
                 .rotate_agent_token(who, name)
