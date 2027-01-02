@@ -238,6 +238,10 @@ pub struct RuleEdit {
     /// Name no group.
     #[arg(long)]
     pub no_groups: bool,
+    /// Let the rule become one for every agent. Without this, a change that
+    /// leaves a rule naming no agent, user or group is refused.
+    #[arg(long)]
+    pub every_agent: bool,
     /// What the rule is for.
     #[arg(long, value_name = "TEXT", conflicts_with = "no_description")]
     pub description: Option<String>,
@@ -998,7 +1002,21 @@ impl RuleArgs {
                     .find(|r| r["id"] == json!(edit.id))
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("there is no rule {}", edit.id))?;
+                let named = |r: &Value| {
+                    ["agents", "users", "groups"]
+                        .iter()
+                        .any(|k| !r[*k].is_null())
+                };
+                let was_named = named(&rule);
                 edit.apply(&mut rule);
+                // A rule that names no one is a rule for every agent. Taking the
+                // last name off must be meant, not a slip.
+                if was_named && !named(&rule) && !edit.every_agent {
+                    anyhow::bail!(
+                        "that would leave rule {} for every agent; say --every-agent if that is meant",
+                        edit.id
+                    );
+                }
                 let path = format!("rules/{}", edit.id);
                 let answer = api.call(Method::PUT, &path, Some(rule)).await?;
                 show(ctx, api, &answer, |out, r| {

@@ -820,9 +820,15 @@ async function rules() {
       e.preventDefault();
       const data = new FormData(e.target);
       const rule = ruleFrom(data);
-      if (data.get('agents')) rule.agents = list(data.get('agents'));
+      // A list that was not touched goes back as it was, not as it reads with commas
+      // between: a name with a comma in it would come back as two other names.
+      const names = (field, had) => (had && data.get(field) === had.join(', ') ? had : list(data.get(field)));
+      if (data.get('agents')) rule.agents = names('agents', was.agents);
       if (data.getAll('user').length) rule.users = data.getAll('user');
-      if (data.get('groups')) rule.groups = list(data.get('groups'));
+      if (data.get('groups')) rule.groups = names('groups', was.groups);
+      const everyone = (r) => !r.agents && !r.users && !r.groups;
+      if (old && !everyone(old) && everyone(rule)
+        && !confirm(`This makes rule ${old.id} a rule for every agent. Is that meant?`)) return;
       act(async () => {
         if (old) await api('PUT', 'rules/' + old.id, rule);
         else await api('POST', 'rules', rule);

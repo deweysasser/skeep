@@ -782,12 +782,12 @@ impl Store {
         let detail = to_json(rule)?;
         let target = id.to_string();
         let ((), policy) = self.change(who, "change rule", &target, &detail, |tx, _| {
-            let owner = rule_to_change(tx, who, id, "change")?;
+            rule_to_change(tx, who, id, "change")?;
             may_make_rule(tx, who, rule)?;
-            // A user's rule an administrator corrects stays that user's, as long
-            // as it is still about their agents alone.
-            let keeper = owner.or_else(|| who.user.clone());
-            let owner = rule_owner(tx, keeper.as_deref(), rule)?;
+            // Whose it is now is decided as for a new rule. A user's rule that an
+            // administrator changes is the system's from then on: it may now deny,
+            // and its old owner must not be able to delete what was imposed.
+            let owner = rule_owner(tx, who.user.as_deref(), rule)?;
             tx.execute(
                 "UPDATE rule SET spec = ?1, owner = ?2 WHERE id = ?3",
                 params![detail, owner, id],
@@ -1107,6 +1107,7 @@ impl Store {
                 // themselves. A rule that names people and is about none of that
                 // is not shown.
                 let me = who.user.as_ref();
+                let whole = serde_json::to_string(&rule)?;
                 let names_me = rule
                     .users
                     .as_ref()
@@ -1130,6 +1131,11 @@ impl Store {
                 if scoped && rule.agents.is_none() && rule.users.is_none() && rule.groups.is_none()
                 {
                     continue;
+                }
+                // What a rule is for may speak of those it names. Whoever is shown
+                // less than the whole rule is not shown that.
+                if serde_json::to_string(&rule)? != whole {
+                    rule.description = None;
                 }
             }
             out.push(RuleView {
@@ -3261,25 +3267,66 @@ mod tests {
             Some("b.example")
         );
 
-        // An administrator's correction leaves her rule hers; widened, it is the system's.
-        store
-            .put_rule(
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_rule_is_the_systems_and_a_description_goes_with_the_whole_rule() {
+        let (dir, mut store, ann, _bob) = peopled("rule-edit-owner");
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        let rule = |agents: Option<&[&str]>, description: Option<&str>| RawRule {
+            description: description.map(str::to_string),
+            action: RawAction::Allow,
+            host: Some("a.example".into()),
+            cidr: None,
+            ports: None,
+            agents: agents.map(|a| a.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
+        };
+        let seen = |store: &Store, who: &Who, id: i64| {
+            let mut all = store.rules(who).unwrap();
+            all.retain(|r| r.id == id);
+            all.pop().unwrap()
+        };
+        let mine = Some(&["ann-bot"][..]);
+        let (hers, _) = store.add_rule(&ann, &rule(mine, Some("mine"))).unwrap();
+        let (all, _) = store
+            .add_rule(&sys(), &rule(None, Some("for all")))
+            .unwrap();
+        let (both, _) = store
+            .add_rule(
                 &sys(),
-                hers,
-                &rule("fixed.example", Some(&["ann-bot"]), None),
+                &rule(Some(&["ann-bot", "bob-bot"]), Some("bob is on notice")),
             )
             .unwrap();
-        assert_eq!(only(&store, hers).owner.as_deref(), Some("ann"));
-        assert_eq!(only(&store, hers).rule.description, None);
-        store
-            .put_rule(&sys(), hers, &rule("fixed.example", None, None))
-            .unwrap();
-        assert_eq!(only(&store, hers).owner, None);
-        assert!(matches!(
-            store.put_rule(&ann, hers, &rule("a.example", Some(&["ann-bot"]), None)),
-            Err(Error::Forbidden(_))
-        ));
 
+        // What a rule is for is shown to whoever is shown all of it, and to no one else.
+        assert_eq!(
+            seen(&store, &ann, hers).rule.description.as_deref(),
+            Some("mine")
+        );
+        assert_eq!(
+            seen(&store, &ann, all).rule.description.as_deref(),
+            Some("for all")
+        );
+        assert_eq!(seen(&store, &ann, both).rule.description, None);
+        assert_eq!(
+            seen(&store, &sys(), both).rule.description.as_deref(),
+            Some("bob is on notice")
+        );
+
+        // A rule an administrator changes is the system's from then on, as one they
+        // made would be: she cannot delete or change what was imposed on her agent.
+        assert_eq!(seen(&store, &sys(), hers).owner.as_deref(), Some("ann"));
+        let mut deny = rule(mine, None);
+        deny.action = RawAction::Deny;
+        store.put_rule(&sys(), hers, &deny).unwrap();
+        assert_eq!(seen(&store, &sys(), hers).owner, None);
+        assert!(store.delete_rule(&ann, hers).is_err());
+        assert!(store.put_rule(&ann, hers, &rule(mine, None)).is_err());
+        assert_eq!(seen(&store, &sys(), hers).rule.action, RawAction::Deny);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

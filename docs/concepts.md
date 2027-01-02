@@ -8,7 +8,7 @@
   `*.example.com`), a port, optionally a path and methods, a header, and a format such as `Bearer {secret}`.
 - **Grant**: an agent's use of a secret, optionally for fewer methods than the binding.
 - **Rule**: `allow` or `deny`, for a host name or an address range, optionally for certain ports, agents, users or
-  groups. It can carry a description, which decides nothing and is shown to everyone who is shown the rule.
+  groups. It can carry a description, which decides nothing and is shown to whoever is shown the whole rule.
 - **User**: a person who signs in through OIDC.
 - **The system**: the owner of whatever an API token makes, and of everything from before there were users.
 
