@@ -70,3 +70,4 @@ form.inline input[name=value], form.inline input[name=groups] { flex: 1; min-wid
 .bar label.check { margin: 0; }
 td .muted.mono { font-size: 12px; }
 tr.marked td { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.checks.many { max-height: 9rem; overflow-y: auto; }

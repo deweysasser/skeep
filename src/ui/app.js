@@ -981,7 +981,8 @@ async function secret(name) {
 }
 
 async function rules() {
-  const [all, settings] = await Promise.all([api('GET', 'rules'), api('GET', 'settings')]);
+  const [all, settings, known] = await Promise.all([
+    api('GET', 'rules'), api('GET', 'settings'), api('GET', 'agents')]);
   const byDefault = el('div', { class: 'setting' },
     el('label', { class: 'check' },
       el('input', {
@@ -1016,6 +1017,10 @@ async function rules() {
   const old = editing && editing.mine ? editing : null;
   const was = old || (drafted && drafted.rule) || {};
   const choice = (value) => el('option', { selected: was.action === value }, value);
+  // The agents to pick from: the ones the caller sees, and any the rule already
+  // names that they do not, so that saving does not take those off it.
+  const picks = [...new Set([...known.map((a) => a.name), ...(was.agents || [])])]
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
   const form = el('form', {
     class: 'add',
@@ -1026,7 +1031,12 @@ async function rules() {
       // A list that was not touched goes back as it was, not as it reads with commas
       // between: a name with a comma in it would come back as two other names.
       const names = (field, had) => (had && data.get(field) === had.join(', ') ? had : list(data.get(field)));
-      if (data.get('agents')) rule.agents = names('agents', was.agents);
+      // Agents are picked from the ones there are, never typed.
+      if (data.getAll('agent').length) rule.agents = data.getAll('agent');
+      else if (!me.admin) {
+        $('message').textContent = 'Pick at least one of your agents.';
+        return;
+      }
       if (data.getAll('user').length) rule.users = data.getAll('user');
       if (data.get('groups')) rule.groups = names('groups', was.groups);
       const everyone = (r) => !r.agents && !r.users && !r.groups;
@@ -1052,10 +1062,12 @@ async function rules() {
     field('Host, *.domain, api*.domain or address range', {
       name: 'target', required: true, placeholder: '10.0.0.0/8', value: was.host || was.cidr }),
     field('Ports (optional)', { name: 'ports', placeholder: '443, 8443', value: (was.ports || []).join(', ') }),
-    me.admin
-      ? field('Agents (optional)', { name: 'agents', placeholder: 'every agent', value: (was.agents || []).join(', ') })
-      : field('Your agents', {
-        name: 'agents', required: true, placeholder: 'agent, agent', value: (was.agents || []).join(', ') }),
+    el('div', { class: 'wide' }, me.admin ? 'Agents (none picked: every agent): ' : 'Your agents: ',
+      picks.length
+        ? el('span', { class: 'checks many' }, picks.map((name) => el('label', {},
+          el('input', { type: 'checkbox', name: 'agent', value: name, checked: (was.agents || []).includes(name) }),
+          name)))
+        : el('span', { class: 'muted' }, 'there are no agents yet')),
     me.admin && people.some((u) => u.admitted || (was.users || []).includes(u.id))
       ? el('div', { class: 'wide' }, 'Every agent of: ', el('span', { class: 'checks' },
         people.filter((u) => u.admitted || (was.users || []).includes(u.id)).map((u) => el('label', {},
