@@ -59,7 +59,9 @@ pub struct Settings {
 /// leaves out what is not seen or turns text around, and what would let a name
 /// read as an address or as the identifier it is shown beside.
 fn shown_name(claims: &Value) -> Option<String> {
-    let plain = |c: char| c.is_alphanumeric() || " ._-'".contains(c);
+    // Four code points are letters that show as nothing.
+    let unseen = |c: char| matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}');
+    let plain = |c: char| (c.is_alphanumeric() && !unseen(c)) || " ._-'".contains(c);
     ["preferred_username", "name"]
         .iter()
         .filter_map(|claim| claims[*claim].as_str())
@@ -839,6 +841,9 @@ mod tests {
             "a\u{ad}nn",
             "ann\u{fe0f}",
             "a\u{2028}nn",
+            "\u{3164}",
+            "a\u{115f}nn",
+            "\u{ffa0}\u{1160}",
             "root@example.com",
             "ann (u-2)",
             "ann\" called \"bob",

@@ -683,12 +683,20 @@ fn load_agent(
     })
 }
 
-fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
-    let target = match (raw.host, raw.cidr) {
+/// What a rule is about, as the policy takes it: the checks of a rule's target,
+/// ports and description. A store runs them on every rule it is given, because a
+/// rule for users or groups who have no agent yet is not otherwise read until
+/// one of them makes an agent, and would then fail for them.
+///
+/// # Errors
+///
+/// Says which part is wrong.
+pub fn rule_target(raw: &RawRule) -> anyhow::Result<Target> {
+    let target = match (&raw.host, &raw.cidr) {
         (Some(host), None) => {
-            Target::Host(HostPattern::parse(&host).map_err(|e| anyhow!("host: {e}"))?)
+            Target::Host(HostPattern::parse(host).map_err(|e| anyhow!("host: {e}"))?)
         }
-        (None, Some(cidr)) => Target::Cidr(Cidr::parse(&cidr).map_err(|e| anyhow!("cidr: {e}"))?),
+        (None, Some(cidr)) => Target::Cidr(Cidr::parse(cidr).map_err(|e| anyhow!("cidr: {e}"))?),
         _ => bail!("give exactly one of host and cidr"),
     };
     if raw
@@ -705,6 +713,11 @@ fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
             "description is 1 to {MAX_DESCRIPTION_BYTES} bytes on one line; leave it out for none"
         );
     }
+    Ok(target)
+}
+
+fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
+    let target = rule_target(&raw)?;
     if raw.users.is_some() || raw.groups.is_some() {
         bail!("a rule names users or groups only in a store");
     }

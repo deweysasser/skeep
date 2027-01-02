@@ -848,14 +848,13 @@ impl Manage {
             }),
             ("GET", ["settings"]) => self.settings(store),
             ("PUT", ["settings"]) => parse::<Settings>(body).and_then(|input| {
-                if let Some(address) = &input.proxy_address {
-                    let address = Some(address.trim()).filter(|a| !a.is_empty());
-                    store.set_proxy_address(who, address)?;
-                }
-                if let Some(on) = input.default_access {
-                    let policy = store.set_default_access(who, on)?;
-                    self.shared.set_policy(policy);
-                }
+                // Empty is how a form says "none".
+                let address = input
+                    .proxy_address
+                    .as_deref()
+                    .map(|a| Some(a.trim()).filter(|a| !a.is_empty()));
+                let policy = store.put_settings(who, input.default_access, address)?;
+                self.shared.set_policy(policy);
                 self.settings(store)
             }),
             ("GET", ["rules"]) => store.rules(who).map(|v| ok(&v)).map_err(Error::from),

@@ -63,7 +63,7 @@ The proxy is layered so that every decision is a pure function that can be teste
   `Shared::set_policy` while still holding the store lock.
 - **`oidc.rs`**: authorization code flow with PKCE. `verify` is the pure check of an ID token (signature against the
   provider's keys, RS256 or ES256 only, then issuer, audience, expiry, nonce); `testing::Signer` makes tokens for tests.
-- **`commands/admin.rs`**: `status`, `agent`, `secret`, `rule`, `user`, `log`, `audit`. They are API clients and
+- **`commands/admin.rs`**: `status`, `proxy-address`, `agent`, `secret`, `rule`, `user`, `log`, `audit`. They are API clients and
   nothing more.
 - **`ca.rs`**: loads or creates the CA, mints leaf certificates, caches a `rustls::ServerConfig` per host and protocol.
 - **`proxy.rs`**: the listener. `request` authenticates, then `connect` (or `plain_http`) calls `open`, which resolves
@@ -97,7 +97,11 @@ Things that are easy to get wrong here:
 - What the policy says of a rule (`denied by rule N`, `rule N`) is the store's id (`Policy::numbered`), the one
   `rule rm` takes; in file mode it is the position.
 - A rule is changed in place (`put_rule`) only by someone who may delete the old rule and may make the new one:
-  both checks, `rule_to_change` and `may_make_rule`, and the owner is worked out again as for a new rule.
+  both checks, `rule_to_change` and `may_make_rule`. It stays its owner's only when the owner is who changes it;
+  otherwise it is the system's, and a system rule never becomes a person's. The guard against a change that
+  leaves a rule naming no one is in the CLI and the UI, not the store.
+- `may_make_rule` reads a rule's target, ports and description itself (`config::rule_target`): a rule for users
+  or groups with no agent yet is not in the policy, so building the policy does not check it.
   A description is shown only with the whole rule (`Store::rules`).
 - A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
   widened to every agent.

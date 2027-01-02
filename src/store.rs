@@ -700,6 +700,57 @@ impl Store {
         Ok(())
     }
 
+    /// Sets either or both settings in one change, so that a request for both is
+    /// done whole or not at all. `address` is `Some(None)` to go back to the
+    /// address the proxy listens on.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn put_settings(
+        &mut self,
+        who: &Who,
+        default_access: Option<bool>,
+        address: Option<Option<&str>>,
+    ) -> Result<Policy, Error> {
+        who.admin_only("change the settings")?;
+        if let Some(Some(address)) = address {
+            proxy_address(address).map_err(Error::Invalid)?;
+        }
+        let mut detail = Vec::new();
+        if let Some(on) = default_access {
+            detail.push(format!(
+                "default access {}",
+                if on { "allow" } else { "deny" }
+            ));
+        }
+        if let Some(address) = address {
+            detail.push(format!(
+                "proxy address {}",
+                address.unwrap_or("the one it listens on")
+            ));
+        }
+        let detail = detail.join(", ");
+        let ((), policy) = self.change(who, "change settings", "", &detail, |tx, _| {
+            let set = |key: &str, value: Option<&str>| match value {
+                Some(value) => tx.execute(
+                    "INSERT INTO setting (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                ),
+                None => tx.execute("DELETE FROM setting WHERE key = ?1", params![key]),
+            };
+            if let Some(on) = default_access {
+                set(DEFAULT_ACCESS, Some(if on { "true" } else { "false" }))?;
+            }
+            if let Some(address) = address {
+                set(PROXY_ADDRESS, address)?;
+            }
+            Ok(())
+        })?;
+        Ok(policy)
+    }
+
     /// Sets the default that agents follow unless they say otherwise.
     ///
     /// # Errors
@@ -782,12 +833,19 @@ impl Store {
         let detail = to_json(rule)?;
         let target = id.to_string();
         let ((), policy) = self.change(who, "change rule", &target, &detail, |tx, _| {
-            rule_to_change(tx, who, id, "change")?;
+            let old = rule_to_change(tx, who, id, "change")?;
             may_make_rule(tx, who, rule)?;
-            // Whose it is now is decided as for a new rule. A user's rule that an
-            // administrator changes is the system's from then on: it may now deny,
-            // and its old owner must not be able to delete what was imposed.
-            let owner = rule_owner(tx, who.user.as_deref(), rule)?;
+            // It stays its owner's only when its owner is who changes it. A user's
+            // rule that an administrator changes is the system's from then on: it
+            // may now deny, and its old owner must not be able to delete what was
+            // imposed. A system rule never becomes a person's by being changed: it
+            // would go when they do.
+            let owner = match old {
+                Some(owner) if who.user.as_deref() == Some(owner.as_str()) => {
+                    rule_owner(tx, Some(&owner), rule)?
+                }
+                _ => None,
+            };
             tx.execute(
                 "UPDATE rule SET spec = ?1, owner = ?2 WHERE id = ?3",
                 params![detail, owner, id],
@@ -1752,6 +1810,9 @@ fn within_quota(db: &Connection, who: &Who, table: &str) -> Result<(), Error> {
 
 /// Whether the caller may make this rule, or make a rule into it.
 fn may_make_rule(tx: &Transaction<'_>, who: &Who, rule: &RawRule) -> Result<(), Error> {
+    // Read here and not only when the policy is built: a rule for people who
+    // have no agent yet is left out of the policy until one of them has.
+    crate::config::rule_target(rule).map_err(|e| Error::Invalid(e.to_string()))?;
     // A list with nothing in it is not "nobody": it would be kept as a rule
     // that names no one, and such a rule is for everyone.
     if rule.agents.as_ref().is_some_and(Vec::is_empty) {
@@ -3317,6 +3378,22 @@ mod tests {
             Some("bob is on notice")
         );
 
+        // The same when what she is not shown is a user or a group.
+        let mut people = rule(None, Some("about bob too"));
+        people.users = Some(vec!["ann".into(), "bob".into()]);
+        let (for_two, _) = store.add_rule(&sys(), &people).unwrap();
+        people.users = Some(vec!["ann".into()]);
+        let (for_her, _) = store.add_rule(&sys(), &people).unwrap();
+        let mut grouped = rule(None, Some("about the others too"));
+        grouped.groups = Some(vec!["staff".into(), "others".into()]);
+        let (for_groups, _) = store.add_rule(&sys(), &grouped).unwrap();
+        assert_eq!(seen(&store, &ann, for_two).rule.description, None);
+        assert_eq!(seen(&store, &ann, for_groups).rule.description, None);
+        assert_eq!(
+            seen(&store, &ann, for_her).rule.description.as_deref(),
+            Some("about bob too")
+        );
+
         // A rule an administrator changes is the system's from then on, as one they
         // made would be: she cannot delete or change what was imposed on her agent.
         assert_eq!(seen(&store, &sys(), hers).owner.as_deref(), Some("ann"));
@@ -3327,6 +3404,134 @@ mod tests {
         assert!(store.delete_rule(&ann, hers).is_err());
         assert!(store.put_rule(&ann, hers, &rule(mine, None)).is_err());
         assert_eq!(seen(&store, &sys(), hers).rule.action, RawAction::Deny);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_a_rule_never_hands_it_to_whoever_changed_it() {
+        let (dir, mut store, ann, _bob) = peopled("rule-edit-admin");
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store
+            .sign_in("root", "root@example.com", true, &[])
+            .unwrap();
+        let root = Who::user("user:root", "root", true);
+        store
+            .create_agent(&root, "root-bot", Access::Default, &[])
+            .unwrap();
+        let rule = |action, agent: &str, description: Option<&str>| RawRule {
+            description: description.map(str::to_string),
+            action,
+            host: Some("a.example".into()),
+            cidr: None,
+            ports: None,
+            agents: Some(vec![agent.into()]),
+            users: None,
+            groups: None,
+        };
+        let owner = |store: &Store, id: i64| {
+            let mut all = store.rules(&sys()).unwrap();
+            all.retain(|r| r.id == id);
+            all.pop().unwrap().owner
+        };
+        // A deny the system put on an administrator's own agent stays the system's
+        // when that administrator changes it, so it does not go when they do.
+        let (imposed, _) = store
+            .add_rule(&sys(), &rule(RawAction::Deny, "root-bot", None))
+            .unwrap();
+        store
+            .put_rule(
+                &root,
+                imposed,
+                &rule(RawAction::Deny, "root-bot", Some("noted")),
+            )
+            .unwrap();
+        assert_eq!(owner(&store, imposed), None);
+        // A signed-in administrator changing a user's rule makes it the system's.
+        let (hers, _) = store
+            .add_rule(&ann, &rule(RawAction::Allow, "ann-bot", None))
+            .unwrap();
+        store
+            .put_rule(&root, hers, &rule(RawAction::Deny, "ann-bot", None))
+            .unwrap();
+        assert_eq!(owner(&store, hers), None);
+        assert!(store.delete_rule(&ann, hers).is_err());
+        // Their own rule, changed by them, stays theirs.
+        let (own, _) = store
+            .add_rule(&root, &rule(RawAction::Allow, "root-bot", None))
+            .unwrap();
+        store
+            .put_rule(
+                &root,
+                own,
+                &rule(RawAction::Allow, "root-bot", Some("mine")),
+            )
+            .unwrap();
+        assert_eq!(owner(&store, own).as_deref(), Some("root"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_for_people_with_no_agent_yet_is_read_when_it_is_made() {
+        let dir = temp("rule-unread");
+        let mut store = Store::open(&dir).unwrap();
+        let rule = |host: &str, ports: Option<Vec<u16>>, description: Option<&str>| RawRule {
+            description: description.map(str::to_string),
+            action: RawAction::Deny,
+            host: Some(host.into()),
+            cidr: None,
+            ports,
+            agents: None,
+            users: None,
+            groups: Some(vec!["nobody-yet".into()]),
+        };
+        let (id, _) = store
+            .add_rule(&sys(), &rule("x.example", None, Some("fine")))
+            .unwrap();
+        for bad in [
+            rule("x.example", None, Some("")),
+            rule("x.example", None, Some("two\nlines")),
+            rule("x.example", None, Some(&"x".repeat(257))),
+            rule("not a host", None, None),
+            rule("x.example", Some(vec![0]), None),
+        ] {
+            assert!(matches!(
+                store.add_rule(&sys(), &bad),
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(
+                store.put_rule(&sys(), id, &bad),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(store.rules(&sys()).unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_change_together_or_not_at_all() {
+        let (dir, mut store, ann, _bob) = peopled("settings");
+        assert!(matches!(
+            store.put_settings(&ann, Some(true), None),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.put_settings(&sys(), Some(true), Some(Some("a b"))),
+            Err(Error::Invalid(_))
+        ));
+        assert!(!store.default_access().unwrap());
+        store
+            .put_settings(&sys(), Some(true), Some(Some("skeep.internal")))
+            .unwrap();
+        assert!(store.default_access().unwrap());
+        // One of them alone leaves the other as it is.
+        store.put_settings(&sys(), None, Some(None)).unwrap();
+        assert!(store.default_access().unwrap());
+        assert_eq!(store.proxy_address().unwrap(), None);
+        store.put_settings(&sys(), Some(false), None).unwrap();
+        assert!(!store.default_access().unwrap());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

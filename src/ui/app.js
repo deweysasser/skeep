@@ -220,7 +220,8 @@ function showCredentials(c) {
     el('pre', {}, `curl --proxy '${url}' https://example.com/`),
     'Where skeep adds a secret it answers with its own certificate, so a program must trust skeep\'s CA ' +
     'as well as the usual ones. This makes one file with both:',
-    el('pre', {}, `curl -fsS ${location.origin}${c.ca} | cat /etc/ssl/certs/ca-certificates.crt - > ${bundle}`),
+    el('pre', {}, `curl -fsS ${location.origin}${c.ca} -o skeep-ca.pem && ` +
+      `cat /etc/ssl/certs/ca-certificates.crt skeep-ca.pem > ${bundle}`),
     'Then, for curl and for a program:',
     el('pre', {}, `curl --proxy '${url}' --cacert ${bundle} https://example.com/\n` +
       `HTTPS_PROXY='${url}' SSL_CERT_FILE=${bundle} <program>`),
@@ -642,7 +643,7 @@ async function secrets() {
       e.preventDefault();
       const data = new FormData(e.target);
       // The same request replaces a secret, and a replaced value cannot be got back.
-      if (secrets.some((s) => s.name === data.get('name'))) {
+      if (all.some((s) => s.name === data.get('name'))) {
         $('message').textContent = `There is already a secret named ${data.get('name')}. Edit it, or pick another name.`;
         return;
       }
@@ -850,6 +851,12 @@ async function rules() {
     },
   },
     el('h3', {}, old ? `Change rule ${old.id}` : 'New rule'),
+    !old && drafted && drafted.rule
+      ? el('p', { class: 'wide muted' },
+        'Filled in from the activity list and not saved yet. The name is the one the agent asked for: an allow ' +
+        'rule for a name holds wherever that name leads, a private address included, so allow only a name whose ' +
+        'owner you trust.')
+      : null,
     el('label', {}, 'Action', el('select', { name: 'action' }, choice('allow'), choice('deny'))),
     field('Host, *.domain or address range', {
       name: 'target', required: true, placeholder: '10.0.0.0/8', value: was.host || was.cidr }),
@@ -960,7 +967,12 @@ async function activity() {
     rule: { action: 'allow', host: e.host, ports: [e.port], agents: [e.agent] },
   });
   const inject = (e) => show('Secrets', null, {
-    binding: { host: e.host, port: e.port, header: 'Authorization', format: 'Bearer {secret}', methods: ['write'] },
+    // A secret is only ever added inside TLS: a line of plain HTTP leads to the
+    // site's HTTPS port, not to a binding that would add nothing and refuse the rest.
+    binding: {
+      host: e.host, port: e.decision === 'plain' ? 443 : e.port,
+      header: 'Authorization', format: 'Bearer {secret}', methods: ['write'],
+    },
   });
   return [
     el('p', { class: 'muted' }, 'What the proxy has just done, newest first. Only the most recent 500 are kept, in memory.'),

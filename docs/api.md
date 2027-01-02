@@ -84,8 +84,9 @@ Give `host` or `cidr`, not both. `ports`, `agents`, `users`, `groups` and `descr
 of `agents`, `users` and `groups` the rule is for every agent. Only an administrator names users or groups.
 `description` is at most 256 bytes on one line and decides nothing.
 
-`PUT rules/{id}` takes the whole rule, not a part of it: what is left out is gone. Whose the rule is afterwards is
-decided as for a new rule, so a user's rule that an administrator changes becomes the system's.
+`PUT rules/{id}` takes the whole rule, not a part of it: what is left out is gone. The rule stays its
+owner's only when its owner is who changes it: a user's rule that an administrator changes becomes the system's,
+and a system rule stays the system's.
 
 A user who is shown only part of a rule, because it also names agents, users or groups that are not theirs, is not
 shown its description.
