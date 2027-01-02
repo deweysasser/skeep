@@ -321,7 +321,13 @@ pub struct RawRule {
     /// in one of them at their last sign-in. Only in a store, like `users`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<Vec<String>>,
+    /// What the rule is for, in its maker's words. It decides nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
+
+/// The longest description of a rule.
+pub const MAX_DESCRIPTION_BYTES: usize = 256;
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -691,6 +697,13 @@ fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
         .is_some_and(|p| p.is_empty() || p.contains(&0))
     {
         bail!("ports must list at least one port, and not 0; leave it out for every port");
+    }
+    if raw.description.as_ref().is_some_and(|d| {
+        d.is_empty() || d.len() > MAX_DESCRIPTION_BYTES || d.chars().any(char::is_control)
+    }) {
+        bail!(
+            "description is 1 to {MAX_DESCRIPTION_BYTES} bytes on one line; leave it out for none"
+        );
     }
     if raw.users.is_some() || raw.groups.is_some() {
         bail!("a rule names users or groups only in a store");

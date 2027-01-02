@@ -41,6 +41,7 @@ curl -H "Authorization: Bearer $T" -X POST $A/agents -d '{"name":"claude","secre
 | `DELETE agents/{name}` | | |
 | `GET rules` | | each with its `id` and `owner` |
 | `POST rules` | a rule | its `id` |
+| `PUT rules/{id}` | a rule | replaces the rule, which keeps its `id`; for whoever may delete it and may make the new one |
 | `DELETE rules/{id}` | | |
 | `GET settings`, `PUT settings` | `default_access`, `proxy_address` | either or both; administrators only to change. `proxy_address` is `host` or `host:port` as agents reach the proxy, and empty clears it. The answer also has `proxy`, the URL agents are told, and `listens` |
 | `GET users` | | administrators only; `name` is what the provider calls them, for showing, and `label` their verified address or subject |
@@ -75,11 +76,16 @@ A **rule**:
 
 ```json
 { "action": "allow", "host": "ha.example.org", "ports": [443],
-  "agents": ["claude"], "users": ["auth0|123"], "groups": ["residents"] }
+  "agents": ["claude"], "users": ["auth0|123"], "groups": ["residents"],
+  "description": "Home Assistant, for residents" }
 ```
 
-Give `host` or `cidr`, not both. `ports`, `agents`, `users` and `groups` may be left out; with none of the last
-three the rule is for every agent. Only an administrator names users or groups.
+Give `host` or `cidr`, not both. `ports`, `agents`, `users`, `groups` and `description` may be left out; with none
+of `agents`, `users` and `groups` the rule is for every agent. Only an administrator names users or groups.
+`description` is at most 256 bytes on one line and decides nothing.
+
+`PUT rules/{id}` takes the whole rule, not a part of it: what is left out is gone. A user's rule that an
+administrator changes stays that user's while it is still about their agents alone.
 
 ## Signing in
 
