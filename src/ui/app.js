@@ -483,6 +483,16 @@ function hostCell(host, text, rest) {
   return el('td', { class: 'mono', 'data-sort': byDomain(host, rest) }, text);
 }
 
+// A cell that lists where a secret is sent, sorted by the domains of its hosts:
+// first by the one that comes first, then by the next. What it shows leads with
+// the method, which is not what anyone sorts a destination by.
+function bindingsCell(bindings, grant) {
+  const keys = bindings.map((b) => byDomain(b.host, `${b.port}${b.path || ''}`))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  return el('td', { class: 'mono', 'data-sort': keys.join(' ') },
+    bindings.map((b) => el('div', {}, describe(b, grant))));
+}
+
 function target(r) {
   return (r.host || r.cidr) + (r.ports ? ' : ' + r.ports.join(', ') : '');
 }
@@ -551,7 +561,7 @@ async function agent(name) {
       }), me.admin ? staysBox(s.grant.stays, (stays) =>
         setGrants(grants.map((g) => (g.name === s.name ? { ...g, stays } : g)))) : null]
       : el('span', { class: 'muted' }, `${methods(s.grant.methods)}: granted by an administrator`)),
-    el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b, s.grant)))),
+    bindingsCell(s.bindings, s.grant),
     el('td', { class: 'actions' }, el('button', {
       class: 'danger', onclick: () => setGrants(grants.filter((g) => g.name !== s.name)),
     }, 'Withdraw'))));
@@ -815,7 +825,7 @@ async function secrets() {
   const rows = all.map((s) => el('tr', {},
     el('td', { class: 'mono' }, link('/secrets/' + encodeURIComponent(s.name), {}, () => open(s.name), s.name)),
     el('td', {}, standing(s)),
-    el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b)))),
+    bindingsCell(s.bindings),
     el('td', {}, s.agents.length),
     el('td', { class: 'actions' }, el('button', { onclick: () => open(s.name) }, s.mine ? 'Edit' : 'View'))));
 
