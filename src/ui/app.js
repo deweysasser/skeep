@@ -1175,6 +1175,68 @@ function time(t) {
   return new Date(t).toLocaleTimeString();
 }
 
+// Shows a new provisioner token, once.
+function showProvisioner(p) {
+  $('once').hidden = false;
+  $('once').replaceChildren(
+    el('strong', {}, `Provisioner token ${p.name}. It is shown this once and not stored.`),
+    el('pre', {}, p.token),
+    `It makes clones of ${p.templates.join(', ')}, lists and deletes them, and replaces their tokens:`,
+    el('pre', {}, `curl -H 'Authorization: Bearer ${p.token}' -X POST ` +
+      `${location.origin}/api/v1/agents/${p.templates[0]}/clones -d '{"suffix":"SESSION"}'`),
+    el('button', { onclick: () => { $('once').hidden = true; $('once').replaceChildren(); } }, 'Done'));
+}
+
+// Provisioner tokens: API tokens for a program that makes a clone for each session.
+async function provisioners() {
+  const [all, known] = await Promise.all([api('GET', 'provisioners'), api('GET', 'agents')]);
+  // A template is an agent that is not itself a clone.
+  const templates = known.filter((a) => !a.template).map((a) => a.name);
+  const rows = all.map((p) => el('tr', {},
+    el('td', { class: 'mono' }, p.name),
+    el('td', { class: 'mono' }, p.templates.join(', ')),
+    el('td', {}, known.filter((a) => p.templates.includes(a.template)).length),
+    el('td', { 'data-sort': p.created }, new Date(p.created).toLocaleString()),
+    el('td', { class: 'actions' }, el('button', {
+      class: 'danger',
+      onclick: () => confirm(`Delete provisioner token ${p.name}? Whatever holds it can make no more clones. ` +
+        'The clones it made stay until they expire or are deleted.') &&
+        act(() => api('DELETE', 'provisioners/' + encodeURIComponent(p.name))),
+    }, 'Delete'))));
+  const form = el('form', {
+    class: 'add',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const data = new FormData(e.target);
+      const picked = data.getAll('template');
+      if (!picked.length) {
+        $('message').textContent = 'Pick at least one agent for it to make clones of.';
+        return;
+      }
+      act(async () => showProvisioner(
+        await api('POST', 'provisioners', { name: data.get('name'), templates: picked })));
+    },
+  },
+    el('h3', {}, 'New provisioner token'),
+    field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
+    el('div', { class: 'wide' }, 'May make clones of: ',
+      templates.length
+        ? el('span', { class: 'checks many' }, templates.map((name) => el('label', {},
+          el('input', { type: 'checkbox', name: 'template', value: name }), name)))
+        : el('span', { class: 'muted' }, 'there are no agents yet')),
+    el('div', {}, el('button', {}, 'Create token')),
+    el('p', { class: 'wide muted' },
+      'For a program that makes an agent for each session. With this token it can make clones of the agents ' +
+      'picked here, list and delete those clones and replace their tokens, and nothing else. A clone has its ' +
+      'template\'s secrets and network access, and every clone made this way expires.'));
+  return [
+    el('h3', {}, 'Provisioner tokens'),
+    all.length ? table(['Token', 'Makes clones of', 'Clones', 'Created', ''], rows)
+      : el('p', { class: 'muted' }, 'None yet.'),
+    form,
+  ];
+}
+
 async function settings() {
   const now = await api('GET', 'settings');
   const form = el('form', {
@@ -1197,7 +1259,7 @@ async function settings() {
       `The proxy listens on ${now.listens}. What is set here is what a new agent's instructions and the ` +
       `top of this page show; it changes nothing the proxy does. Agents are now told ${reachable(now.proxy)}. ` +
       'Leave it empty to show the address the proxy listens on.'));
-  return [form];
+  return [form, ...await provisioners()];
 }
 
 // Text that speaks of a rule by its number, with each such mention a link to the rule.
