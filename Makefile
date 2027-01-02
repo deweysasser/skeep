@@ -20,6 +20,8 @@ DIST := dist
 PACKAGE ?= $(DIST)/$(BASENAME)-$(PKG_OS)-$(PKG_ARCH).zip
 IMAGE ?= $(BASENAME)
 DOCKER ?= docker
+# The cargo profile `make image` builds with. `quick` is for trying an image, not for a release.
+IMAGE_PROFILE ?= release
 RUST_VERSION ?= $(shell rustc --version | awk '{print $$2}')
 LAST_RELEASE ?=
 
@@ -28,7 +30,7 @@ VERSION ?= $(shell ./utils/version.sh)
 
 # Values that can come from the environment or a CI ref name reach recipes as quoted
 # shell variables ("$$IMAGE"), never as text expanded into the command line.
-export VERSION IMAGE RUST_VERSION BASENAME LAST_RELEASE PACKAGE PROGRAM
+export VERSION IMAGE RUST_VERSION BASENAME LAST_RELEASE PACKAGE PROGRAM IMAGE_PROFILE
 
 .PHONY: all compile test vet deny install package image changelog hooks tools update-repo info clean
 
@@ -56,7 +58,7 @@ package: compile
 	zip -j "$$PACKAGE" "$$PROGRAM"
 
 image:
-	$(DOCKER) build --build-arg RUST_VERSION="$$RUST_VERSION" --build-arg PROGRAM="$$BASENAME" --build-arg VERSION="$$VERSION" -t "$$IMAGE" .
+	$(DOCKER) build --build-arg RUST_VERSION="$$RUST_VERSION" --build-arg PROGRAM="$$BASENAME" --build-arg VERSION="$$VERSION" --build-arg PROFILE="$$IMAGE_PROFILE" -t "$$IMAGE" .
 
 changelog: CHANGELOG.md
 
