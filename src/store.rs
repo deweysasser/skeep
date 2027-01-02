@@ -1383,8 +1383,10 @@ impl Store {
                 }
                 _ => None,
             };
+            // Whatever it was, it is now what the person changing it decided: it
+            // no longer counts as one that came with an agent.
             tx.execute(
-                "UPDATE rule SET spec = ?1, owner = ?2 WHERE id = ?3",
+                "UPDATE rule SET spec = ?1, owner = ?2, carried = 0 WHERE id = ?3",
                 params![detail, owner, id],
             )?;
             Ok(())
@@ -1647,12 +1649,15 @@ impl Store {
             //
             // A grant of what the new owner does not hold becomes one that stays,
             // as if the administrator doing this had made it. The new owner may
-            // take it away and may not make it again (`set_grants`).
+            // take it away and may not make it again (`set_grants`). A grant of
+            // what they do hold is theirs like any they make, whatever it was
+            // under the last owner: it goes if they stop holding the secret.
             if let Some(owner) = owner {
                 tx.execute(
                     &format!(
-                        "UPDATE grant_ SET by_admin = 1 WHERE agent = ?1 AND secret IN ( \
-                             SELECT s.name FROM secret s WHERE NOT {})",
+                        "UPDATE grant_ SET by_admin = NOT EXISTS ( \
+                             SELECT 1 FROM secret s WHERE s.name = grant_.secret AND {}) \
+                         WHERE agent = ?1",
                         held_by("?2")
                     ),
                     params![name, owner],
@@ -2385,11 +2390,18 @@ fn stand_beside(tx: &Transaction<'_>, who: &Who, from: &str, name: &str) -> Resu
          SELECT ?2, secret, access, by_admin FROM grant_ WHERE agent = ?1",
         params![from, name],
     )?;
-    let rules: Vec<(i64, String, Option<String>)> = tx
-        .prepare("SELECT id, spec, owner FROM rule ORDER BY id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    for (id, spec, rule_owner) in rules {
+    let rules = tx
+        .prepare("SELECT id, spec, owner, carried FROM rule ORDER BY id")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, spec, rule_owner, carried) in rules {
         let mut rule: RawRule = serde_json::from_str(&spec)
             .map_err(|_| Error::Internal(anyhow!("rule {id} in the store is not valid")))?;
         let Some(agents) = rule.agents.as_mut() else {
@@ -2402,6 +2414,18 @@ fn stand_beside(tx: &Transaction<'_>, who: &Who, from: &str, name: &str) -> Resu
         // may not, so a rule is never skipped: it is joined, or nothing is done.
         if !who.owns(rule_owner.as_deref()) {
             return Err(set_up_by_admin(from));
+        }
+        if carried {
+            // A rule that came with an agent is kept when its owner may no
+            // longer define network access. That is for the agent it came
+            // with: this one gets a rule like it that its maker decided on.
+            rule.agents = Some(vec![name.to_string()]);
+            may_make_rule(tx, who, &rule)?;
+            tx.execute(
+                "INSERT INTO rule (spec, owner) VALUES (?1, ?2)",
+                params![to_json(&rule)?, rule_owner],
+            )?;
+            continue;
         }
         agents.push(name.to_string());
         may_make_rule(tx, who, &rule)?;
@@ -4665,6 +4689,46 @@ mod tests {
             store.rules(&bob).unwrap().iter().filter(|r| r.mine).count(),
             0
         );
+
+        // A rule he changes once he may define access is his decision, and goes
+        // when that leave does. So does a rule made for a copy of the agent.
+        store.update_user(&sys(), "bob", None, Some(true)).unwrap();
+        store
+            .set_agent_owner(&sys(), "ann-bot", Some("ann"))
+            .unwrap();
+        store
+            .add_rule(&ann, &rule(RawAction::Allow, 8080, &["ann-bot"]))
+            .unwrap();
+        let policy = store
+            .set_agent_owner(&sys(), "ann-bot", Some("bob"))
+            .unwrap();
+        assert!(reaches(&policy, "ann-bot", 8080));
+        let his = store.rules(&bob).unwrap();
+        let carried = his.iter().find(|r| r.mine).unwrap().id;
+        let (_, policy) = store.copy_agent(&sys(), "ann-bot", "bob-copy").unwrap();
+        assert!(reaches(&policy, "bob-copy", 8080));
+        let policy = store
+            .put_rule(&bob, carried, &rule(RawAction::Allow, 9000, &["ann-bot"]))
+            .unwrap();
+        assert!(reaches(&policy, "ann-bot", 9000) && reaches(&policy, "bob-copy", 8080));
+        let policy = store.update_user(&sys(), "bob", None, Some(false)).unwrap();
+        assert!(!reaches(&policy, "ann-bot", 9000) && !reaches(&policy, "bob-copy", 8080));
+        // A grant that stayed under one owner is the next owner's own if they
+        // hold the secret, and goes when they stop holding it.
+        store
+            .update_agent(&sys(), "ann-bot", None, Some(&["sys-key!".into()]))
+            .unwrap();
+        store
+            .share_secret(&sys(), "sys-key", None, Some(&["ann".into()]), None)
+            .unwrap();
+        store
+            .set_agent_owner(&sys(), "ann-bot", Some("ann"))
+            .unwrap();
+        assert_eq!(store.agents(&ann).unwrap()[0].secrets, ["sys-key"]);
+        let policy = store
+            .share_secret(&sys(), "sys-key", None, Some(&[]), None)
+            .unwrap();
+        assert!(policy.agent("ann-bot").unwrap().secrets.is_empty());
 
         // Given to someone who may define it, the deny rule is theirs too.
         store
