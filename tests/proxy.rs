@@ -1205,7 +1205,9 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
 
     // A clone stops being an agent when its time passes, with no change made
     // and nothing yet having deleted it.
-    let brief = json!({ "suffix": "brief", "expires_in": 2 });
+    // Long enough for a slow machine to make one request inside it: the time is
+    // kept in whole seconds, so it may have nearly a second less than it asked for.
+    let brief = json!({ "suffix": "brief", "expires_in": 5 });
     let (status, made) = manage(&base, admin, Method::POST, "agents/bot/clones", Some(brief)).await;
     assert_eq!(status, 201, "{made}");
     let brief_token = made["token"].as_str().unwrap().to_string();
@@ -1217,7 +1219,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     };
     let (_, events) = manage(&base, admin, Method::GET, "activity", None).await;
     assert!(did(&events, "bot-brief"), "{events}");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let hits = upstream.hits();
     let late = named("bot-brief", &brief_token).get(&url).send().await;
     assert!(
