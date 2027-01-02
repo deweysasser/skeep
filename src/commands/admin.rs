@@ -501,7 +501,13 @@ fn credentials(out: &mut dyn Write, api: &ApiArgs, c: &Value) -> std::io::Result
     )?;
     writeln!(
         out,
-        "  curl -fsS {ca} | cat /etc/ssl/certs/ca-certificates.crt - > skeep-ca-bundle.pem"
+        "  curl -fsS {ca} -o skeep-ca.pem && \\\n    \
+         cat /etc/ssl/certs/ca-certificates.crt skeep-ca.pem > skeep-ca-bundle.pem"
+    )?;
+    writeln!(
+        out,
+        "(that address is the one this command used for the API; from the agent's machine use\n \
+         the name it reaches skeep by, or copy ca.pem there)"
     )?;
     writeln!(
         out,
@@ -554,7 +560,6 @@ fn shared_with(secret: &Value) -> String {
     with.join(", ")
 }
 
-/// Whom a rule is for, in words.
 /// Prints the rules as a table.
 fn list_rules(out: &mut dyn Write, rules: &Value) -> std::io::Result<()> {
     let or = |v: &Value, all: &str| {
@@ -592,8 +597,23 @@ fn target_key(target: &str) -> &'static str {
 }
 
 impl RuleEdit {
-    /// Makes a rule as the API listed it into the rule to put in its place.
-    fn apply(&self, rule: &mut Value) {
+    /// Makes a rule as the API listed it into the rule to put in its place. Says
+    /// no, having changed it all the same, when that would make a rule that named
+    /// someone into one that names no one, which is a rule for every agent, and
+    /// `--every-agent` was not given: taking the last name off must be meant.
+    #[must_use]
+    fn apply(&self, rule: &mut Value) -> bool {
+        let named = |r: &Value| {
+            ["agents", "users", "groups"]
+                .iter()
+                .any(|k| !r[*k].is_null())
+        };
+        let was_named = named(rule);
+        self.change(rule);
+        self.every_agent || !was_named || named(rule)
+    }
+
+    fn change(&self, rule: &mut Value) {
         let Some(fields) = rule.as_object_mut() else {
             return;
         };
@@ -649,6 +669,7 @@ impl RuleEdit {
     }
 }
 
+/// Whom a rule is for, in words.
 fn rule_scope(rule: &Value) -> String {
     let list = |key: &str, what: &str| {
         rule[key]
@@ -1002,16 +1023,7 @@ impl RuleArgs {
                     .find(|r| r["id"] == json!(edit.id))
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("there is no rule {}", edit.id))?;
-                let named = |r: &Value| {
-                    ["agents", "users", "groups"]
-                        .iter()
-                        .any(|k| !r[*k].is_null())
-                };
-                let was_named = named(&rule);
-                edit.apply(&mut rule);
-                // A rule that names no one is a rule for every agent. Taking the
-                // last name off must be meant, not a slip.
-                if was_named && !named(&rule) && !edit.every_agent {
+                if !edit.apply(&mut rule) {
                     anyhow::bail!(
                         "that would leave rule {} for every agent; say --every-agent if that is meant",
                         edit.id
@@ -1234,4 +1246,74 @@ runs! {
     UserArgs => "user",
     LogArgs => "log",
     AuditArgs => "audit",
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        edit: RuleEdit,
+    }
+
+    fn edit(flags: &[&str]) -> RuleEdit {
+        let mut line = vec!["x", "7"];
+        line.extend(flags);
+        Line::parse_from(line).edit
+    }
+
+    /// A rule as `GET rules` lists it, with every part set.
+    fn listed() -> Value {
+        json!({
+            "id": 7, "owner": null, "mine": true,
+            "action": "allow", "host": "a.example", "ports": [443, 8443],
+            "agents": ["bot"], "users": ["u-1"], "groups": ["staff"], "description": "why",
+        })
+    }
+
+    #[test]
+    fn an_edit_keeps_what_it_was_not_given() {
+        let mut rule = listed();
+        assert!(edit(&["--description", "new"]).apply(&mut rule));
+        let mut want = listed();
+        want["description"] = json!("new");
+        for shown in ["id", "owner", "mine"] {
+            want.as_object_mut().unwrap().remove(shown);
+        }
+        assert_eq!(rule, want);
+        // What goes back is a rule the API takes: nothing the list added is left.
+        serde_json::from_value::<crate::config::RawRule>(rule).unwrap();
+
+        let mut rule = listed();
+        let moved = ["--target", "10.0.0.0/8", "--any-port", "--action", "deny"];
+        assert!(edit(&moved).apply(&mut rule));
+        assert_eq!(rule["cidr"], "10.0.0.0/8");
+        assert!(rule["host"].is_null() && rule["ports"].is_null());
+        assert_eq!(rule["action"], "deny");
+        assert_eq!(rule["agents"], json!(["bot"]));
+
+        let mut rule = listed();
+        assert!(edit(&["--agent", "a", "--agent", "b", "--no-description"]).apply(&mut rule));
+        assert_eq!(rule["agents"], json!(["a", "b"]));
+        assert!(rule["description"].is_null());
+        assert_eq!(rule["groups"], json!(["staff"]));
+    }
+
+    #[test]
+    fn taking_the_last_name_off_a_rule_must_be_meant() {
+        let all = ["--no-agents", "--no-users", "--no-groups"];
+        let mut rule = listed();
+        assert!(!edit(&all).apply(&mut rule));
+        let mut rule = listed();
+        assert!(edit(&[&all[..], &["--every-agent"]].concat()).apply(&mut rule));
+        assert!(rule["agents"].is_null() && rule["users"].is_null() && rule["groups"].is_null());
+        // Some names left, or none to begin with, is no widening.
+        let mut rule = listed();
+        assert!(edit(&["--no-agents", "--no-users"]).apply(&mut rule));
+        let mut rule = json!({ "id": 7, "action": "deny", "host": "a.example" });
+        assert!(edit(&["--description", "for all"]).apply(&mut rule));
+    }
 }

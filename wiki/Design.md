@@ -59,6 +59,10 @@ Decided while building the user model:
 
 - What predates users, or is made with the API token, belongs to the *system*.  An admin is a user who sees everything; to act for the system they change a thing's owner to "system".
 - Only a system secret can be shared: with every user, with named users, or with groups from the OIDC provider.  Whoever it is shared with may grant it to their own agents.
+- A rule can be changed in place and keeps its number.  It stays its owner's only when its owner changes it: a user's rule that an admin changes becomes the system's, and a system rule never becomes a person's.
+- A rule's description is shown only to those who are shown the whole rule.
+- The address agents are told to reach the proxy at is a setting in the store.  It is for display only.
+- A user is shown by the name the provider calls them.  That name is theirs to choose, so it decides nothing and always stands beside their verified address or subject.
 - An admin may grant any secret to any agent.  Such a grant is marked as one that *stays*; any other grant ends when the agent's owner stops holding the secret.
 - A user's own secret approves its endpoint only at a public address.  This closes "any user can define a secret for an internal site and so reach it".  To open an internal site, an admin writes an allow rule for the users or groups who may reach it (e.g. "residents may reach ha.example.org"); each of them can then use their own secret there, and nobody else can.
 - A user writes network rules for their own agents only when an admin has allowed that user to.

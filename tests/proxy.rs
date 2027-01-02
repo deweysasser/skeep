@@ -923,6 +923,51 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     let (status, _) = manage(&base, None, Method::PUT, &format!("rules/{id}"), None).await;
     assert_eq!(status, 401);
 
+    // A changed rule is in force at once: made to deny where the agent's secret
+    // goes, it stops the agent, and deleted it lets the agent through again.
+    let stop = json!({ "action": "deny", "cidr": "127.0.0.1/32", "agents": ["bot"] });
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        &format!("rules/{id}"),
+        Some(stop),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(agent(&new_token).get(&url).send().await.is_err());
+    manage(&base, admin, Method::DELETE, &format!("rules/{id}"), None).await;
+    assert_eq!(
+        agent(&new_token).get(&url).send().await.unwrap().status(),
+        200
+    );
+
+    // The address agents are told is the one that was set, with the proxy's own
+    // port unless one is given. Setting it leaves the other setting alone.
+    let (_, before) = manage(&base, admin, Method::GET, "settings", None).await;
+    let set = |address: &'static str| {
+        let body = json!({ "proxy_address": address });
+        manage(&base, admin, Method::PUT, "settings", Some(body))
+    };
+    let (status, _) = set("a b").await;
+    assert_eq!(status, 400);
+    let (status, told) = set("  skeep.internal  ").await;
+    assert_eq!(status, 200);
+    let listens = told["listens"].as_str().unwrap();
+    let proxy_port = listens.rsplit(':').next().unwrap();
+    assert_eq!(told["proxy"], format!("http://skeep.internal:{proxy_port}"));
+    assert_eq!(told["default_access"], before["default_access"]);
+    let (_, status_now) = manage(&base, admin, Method::GET, "status", None).await;
+    assert_eq!(status_now["proxy"], told["proxy"]);
+    let new = Some(json!({ "name": "told" }));
+    let (_, made) = manage(&base, admin, Method::POST, "agents", new).await;
+    assert_eq!(made["proxy"], told["proxy"]);
+    manage(&base, admin, Method::DELETE, "agents/told", None).await;
+    let (_, told) = set("skeep.internal:9").await;
+    assert_eq!(told["proxy"], "http://skeep.internal:9");
+    let (_, told) = set("").await;
+    assert_eq!(told["proxy"], before["proxy"]);
+
     // Deleting the agent closes a passthrough tunnel it already has open.
     let other = Upstream::start(false).await;
     let target = format!("127.0.0.1:{}", other.port());
@@ -1073,6 +1118,7 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         json!({
             "iss": idp.issuer, "aud": "skeep", "sub": format!("sub|{email}"), "exp": now + 300,
             "nonce": nonce, "email": email, "email_verified": true,
+            "preferred_username": email.split('@').next(),
         })
     };
 
@@ -1168,7 +1214,13 @@ async fn a_person_signs_in_with_oidc_and_manages_with_a_session() {
         .unwrap()
         .json_value()
         .await;
-    assert_eq!(who["actor"], "user:boss@example.com (sub|boss@example.com)");
+    // The name the provider calls them is shown, apart from what identifies them.
+    assert_eq!(
+        who["actor"],
+        "user:boss@example.com (sub|boss@example.com) called \"boss\""
+    );
+    assert_eq!(who["user"]["name"], "boss");
+    assert_eq!(who["user"]["label"], "boss@example.com");
     assert_eq!(who["via"], "oidc");
     let csrf = who["csrf"].as_str().unwrap().to_string();
 

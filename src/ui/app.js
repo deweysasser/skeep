@@ -25,6 +25,10 @@ let selected = null;
 let timer = null;
 // The rule open for editing on the Rules tab.
 let editing = null;
+// What a form is to start with, when a line of the Activity tab sent the person
+// here: { rule } on the Rules tab, { binding } on the Secrets tab. Nothing is made
+// until they have read the form and sent it.
+let drafted = null;
 
 function el(tag, props, ...children) {
   const node = document.createElement(tag);
@@ -149,11 +153,13 @@ function ownerSelect(owner, onchange) {
     people.filter((u) => u.admitted || u.id === owner).map((u) => option(u.id, called(u))));
 }
 
-// Shows a tab. `rule` is a rule to open for editing on the Rules tab.
-async function show(name, rule) {
+// Shows a tab. `rule` is a rule to open for editing on the Rules tab, and `draft`
+// what its form for something new starts with.
+async function show(name, rule, draft) {
   tab = name;
   selected = null;
   editing = rule || null;
+  drafted = draft || null;
   clearInterval(timer);
   $('message').textContent = '';
   $('tabs').replaceChildren(...Object.keys(views)
@@ -161,6 +167,10 @@ async function show(name, rule) {
     .map((v) => el('button', { class: v === tab ? 'on' : '', onclick: () => show(v) }, v)));
   await redraw();
   if (name === 'Activity') timer = setInterval(redraw, 2000);
+  if (drafted) {
+    const form = document.querySelector('#view form.add');
+    if (form) form.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 async function redraw() {
@@ -210,7 +220,8 @@ function showCredentials(c) {
     el('pre', {}, `curl --proxy '${url}' https://example.com/`),
     'Where skeep adds a secret it answers with its own certificate, so a program must trust skeep\'s CA ' +
     'as well as the usual ones. This makes one file with both:',
-    el('pre', {}, `curl -fsS ${location.origin}${c.ca} | cat /etc/ssl/certs/ca-certificates.crt - > ${bundle}`),
+    el('pre', {}, `curl -fsS ${location.origin}${c.ca} -o skeep-ca.pem && ` +
+      `cat /etc/ssl/certs/ca-certificates.crt skeep-ca.pem > ${bundle}`),
     'Then, for curl and for a program:',
     el('pre', {}, `curl --proxy '${url}' --cacert ${bundle} https://example.com/\n` +
       `HTTPS_PROXY='${url}' SSL_CERT_FILE=${bundle} <program>`),
@@ -632,12 +643,13 @@ async function secrets() {
       e.preventDefault();
       const data = new FormData(e.target);
       // The same request replaces a secret, and a replaced value cannot be got back.
-      if (secrets.some((s) => s.name === data.get('name'))) {
+      if (all.some((s) => s.name === data.get('name'))) {
         $('message').textContent = `There is already a secret named ${data.get('name')}. Edit it, or pick another name.`;
         return;
       }
       act(async () => {
         await api('PUT', 'secrets/' + data.get('name'), { value: data.get('value'), bindings: [bindingFrom(e.target)] });
+        drafted = null;
         e.target.reset();
       });
     },
@@ -645,7 +657,7 @@ async function secrets() {
     el('h3', {}, 'New secret'),
     field('Name', { name: 'name', required: true, pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,63}' }),
     field('Value (never shown again)', { name: 'value', type: 'password', required: true, autocomplete: 'off' }),
-    bindingFields(),
+    bindingFields(drafted && drafted.binding),
     el('div', {}, el('button', {}, 'Save secret')),
     el('p', { class: 'wide muted' }, me.user
       ? 'It will be yours: only your agents can be granted it.' +
@@ -811,7 +823,7 @@ async function rules() {
   // The rule being changed, as it is now; gone if someone deleted it meanwhile.
   const old = editing && all.find((r) => r.id === editing.id && r.mine);
   editing = old || null;
-  const was = old || {};
+  const was = old || (drafted && drafted.rule) || {};
   const choice = (value) => el('option', { selected: was.action === value }, value);
 
   const form = el('form', {
@@ -833,11 +845,18 @@ async function rules() {
         if (old) await api('PUT', 'rules/' + old.id, rule);
         else await api('POST', 'rules', rule);
         editing = null;
+        drafted = null;
         e.target.reset();
       });
     },
   },
     el('h3', {}, old ? `Change rule ${old.id}` : 'New rule'),
+    !old && drafted && drafted.rule
+      ? el('p', { class: 'wide muted' },
+        'Filled in from the activity list and not saved yet. The name is the one the agent asked for: an allow ' +
+        'rule for a name holds wherever that name leads, a private address included, so allow only a name whose ' +
+        'owner you trust.')
+      : null,
     el('label', {}, 'Action', el('select', { name: 'action' }, choice('allow'), choice('deny'))),
     field('Host, *.domain or address range', {
       name: 'target', required: true, placeholder: '10.0.0.0/8', value: was.host || was.cidr }),
@@ -941,14 +960,34 @@ async function settings() {
 
 async function activity() {
   const all = await api('GET', 'activity?limit=1000');
+  // A line leads to the form for a rule or a secret about where it went, filled
+  // in and not sent. The name on the line is whatever the agent asked for: it is
+  // for the person to read before they approve it.
+  const allow = (e) => show('Rules', null, {
+    rule: { action: 'allow', host: e.host, ports: [e.port], agents: [e.agent] },
+  });
+  const inject = (e) => show('Secrets', null, {
+    // A secret is only ever added inside TLS: a line of plain HTTP leads to the
+    // site's HTTPS port, not to a binding that would add nothing and refuse the rest.
+    binding: {
+      host: e.host, port: e.decision === 'plain' ? 443 : e.port,
+      header: 'Authorization', format: 'Bearer {secret}', methods: ['write'],
+    },
+  });
   return [
     el('p', { class: 'muted' }, 'What the proxy has just done, newest first. Only the most recent 500 are kept, in memory.'),
-    table(['Time', 'Agent', 'Destination', 'Decision', 'Detail'], all.map((e) => el('tr', {},
+    table(['Time', 'Agent', 'Destination', 'Decision', 'Detail', ''], all.map((e) => el('tr', {},
       el('td', {}, time(e.time)),
       el('td', { class: 'mono' }, e.agent),
       el('td', { class: 'mono' }, `${e.host}:${e.port}`),
       el('td', { class: e.decision }, e.decision),
-      el('td', { class: 'mono' }, e.detail)))),
+      el('td', { class: 'mono' }, e.detail),
+      el('td', { class: 'actions' },
+        me.rules ? el('button', { title: 'Start an allow rule for this agent and destination', onclick: () => allow(e) },
+          'Allow…') : null,
+        me.rules ? ' ' : null,
+        el('button', { title: 'Start a secret that is sent to this destination', onclick: () => inject(e) },
+          'Secret…'))))),
   ];
 }
 

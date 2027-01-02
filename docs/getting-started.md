@@ -101,7 +101,8 @@ certificate. So a program needs both skeep's CA and the system's, and most setti
 `curl --cacert ca.pem` alone breaks every site that is passed through. Make one file with both and use that:
 
 ```bash
-curl -fsS http://127.0.0.1:3129/ca.pem | cat /etc/ssl/certs/ca-certificates.crt - > skeep-ca-bundle.pem
+curl -fsS http://127.0.0.1:3129/ca.pem -o skeep-ca.pem &&
+  cat /etc/ssl/certs/ca-certificates.crt skeep-ca.pem > skeep-ca-bundle.pem
 export SSL_CERT_FILE=$PWD/skeep-ca-bundle.pem  # also CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE
 curl https://api.github.com/user               # arrives with the Authorization header skeep adds
 ```
