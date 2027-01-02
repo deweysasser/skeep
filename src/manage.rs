@@ -843,7 +843,10 @@ impl Manage {
                 .and_then(|input| {
                     let ((name, token), policy) =
                         store.provision(by, template, input.suffix.as_deref(), input.expires_in)?;
-                    let mut reply = self.apply(policy, &self.credentials(store, &name, &token));
+                    // A clone whose time had passed may have had this name until
+                    // this very change. What that one did is not this one's.
+                    self.shared.replace(policy, |agent| agent == name);
+                    let mut reply = ok(&self.credentials(store, &name, &token));
                     *reply.status_mut() = StatusCode::CREATED;
                     Ok(reply)
                 }),
@@ -943,7 +946,10 @@ impl Manage {
                         input.suffix.as_deref(),
                         input.expires_in,
                     )?;
-                    let mut reply = self.apply(policy, &self.credentials(store, &name, &token));
+                    // A clone whose time had passed may have had this name until
+                    // this very change. What that one did is not this one's.
+                    self.shared.replace(policy, |agent| agent == name);
+                    let mut reply = ok(&self.credentials(store, &name, &token));
                     *reply.status_mut() = StatusCode::CREATED;
                     Ok(reply)
                 }),

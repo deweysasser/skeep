@@ -126,12 +126,12 @@ nothing more:
 | Method and path | Body | Answer |
 | --- | --- | --- |
 | `POST agents/{template}/clones` | `suffix`, `expires_in` (seconds); both may be left out | `201` with `name`, `token`, `proxy`, `ca` |
-| `GET agents` | | the clones of its templates |
+| `GET agents` | | the clones of its templates that a provisioner token made |
 | `POST agents/{name}/token` | | a new token for one of those clones |
 | `DELETE agents/{name}` | | deletes one of those clones |
 
-`{template}` must be one of its templates, and `{name}` a clone of one; anything else is `404`, as an agent that
-does not exist is. Every other route is `403`. A clone made this way always expires: after `expires_in` seconds,
+`{template}` must be one of its templates, and `{name}` a clone of one that was made with a provisioner token;
+anything else is `404`, as an agent that does not exist is. A clone someone made by hand is not a provisioner's. Every other route is `403`. A clone made this way always expires: after `expires_in` seconds,
 or after a day when that is left out, and at most after 30 days. A clone follows its template (see
 [Concepts](concepts.md)), so the most a program holding this token can do is make more agents with exactly a
 template's access.

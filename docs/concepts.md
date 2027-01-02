@@ -75,7 +75,8 @@ asked for, and the same server may be reachable by another name or by its addres
   about fifteen seconds of that time passing. An agent has at most 1024 clones.
 - A **provisioner token** is an API token that can make clones of the templates an administrator gave it, list and
   delete those clones and replace their tokens. It can do nothing else: it sees no secret, rule, setting or
-  person, and no agent but those clones. Every clone it makes expires.
+  person, and no agent but those clones. Every clone it makes expires. A clone made by hand is not its to see
+  or touch, and an agent that is a token's template cannot be given to another owner.
 - **Administrators** are users too: what they make is theirs. They also see and may change everything, and may
   give an agent or a secret to another owner, including the system.
 - Someone new waits until an administrator admits them. Someone shut out cannot sign in; their agents go on
