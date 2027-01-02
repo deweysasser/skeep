@@ -433,7 +433,7 @@ async function agent(name) {
     },
   },
     el('select', { name: 'action' }, el('option', {}, 'allow'), el('option', {}, 'deny')),
-    el('input', { name: 'target', required: true, placeholder: 'host, *.domain or 10.0.0.0/8' }),
+    el('input', { name: 'target', required: true, placeholder: 'host, *.domain, api*.domain or 10.0.0.0/8' }),
     el('input', { name: 'ports', placeholder: 'ports (any)' }),
     el('input', { name: 'description', maxlength: 256, placeholder: 'description (optional)' }),
     el('button', {}, 'Add'));
@@ -589,7 +589,7 @@ function describe(b, grant) {
 function bindingFields(b) {
   b = b || { port: 443, header: 'Authorization', format: 'Bearer {secret}', methods: ['write'] };
   return [
-    field('Host (api.example.com or *.example.com)', { name: 'host', required: true, value: b.host }),
+    field('Host (api.example.com, *.example.com or api*.example.com)', { name: 'host', required: true, value: b.host }),
     field('Port', { name: 'port', type: 'number', value: String(b.port), min: '1', max: '65535' }),
     field('Path prefix (optional)', { name: 'path', placeholder: '/v1', value: b.path }),
     field('Header', { name: 'header', required: true, value: b.header }),
@@ -858,7 +858,7 @@ async function rules() {
         'owner you trust.')
       : null,
     el('label', {}, 'Action', el('select', { name: 'action' }, choice('allow'), choice('deny'))),
-    field('Host, *.domain or address range', {
+    field('Host, *.domain, api*.domain or address range', {
       name: 'target', required: true, placeholder: '10.0.0.0/8', value: was.host || was.cidr }),
     field('Ports (optional)', { name: 'ports', placeholder: '443, 8443', value: (was.ports || []).join(', ') }),
     me.admin

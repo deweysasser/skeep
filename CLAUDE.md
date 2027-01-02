@@ -105,6 +105,9 @@ Things that are easy to get wrong here:
   A description is shown only with the whole rule (`Store::rules`).
 - A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
   widened to every agent.
+- A `*` inside a host pattern (`HostPattern::Glob`) never crosses a dot and never sits in the last two labels.
+  `overlaps` may say yes too often for such patterns and must never say no wrongly: it guards against two bindings
+  writing one header.
 - A `Cidr` matches an address as the destination it stands for (`contains`). Only a deny rule also matches the
   address as written (`covers`).
 - Sign-ins in progress live in a sealed cookie, sessions in memory with a cap per person. Neither may become a table
