@@ -279,4 +279,4 @@ The container image is a static binary on `gcr.io/distroless/static:nonroot`: no
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+AGPL-3.0-only; see [LICENSE](LICENSE).

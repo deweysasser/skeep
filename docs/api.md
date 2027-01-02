@@ -86,3 +86,9 @@ three the rule is for every agent. Only an administrator names users or groups.
 `GET /auth/login` starts the OIDC flow and `GET /auth/callback` ends it; `POST /auth/logout` ends the session and
 needs the CSRF token. `GET /auth/info` says whether OIDC is configured. `GET /ca.pem` is the CA certificate agents
 must trust.
+
+## Documentation
+
+Anyone who can reach the management port can read the documentation, with no token: `GET /llms.txt` is an index
+written for programs, and it links these pages as `/docs/<page>.md`, with `/skeep.example.toml`,
+`/README-TEMPLATE.md` and `/LICENSE`. The UI's header links `/llms.txt`.
