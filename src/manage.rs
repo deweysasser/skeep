@@ -226,9 +226,14 @@ struct CloneAgent {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PutProvisioner {
-    /// Needed to make one; the address says it when changing one.
-    name: Option<String>,
+struct CreateProvisioner {
+    name: String,
+    templates: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetProvisioner {
     templates: Vec<String>,
 }
 
@@ -845,7 +850,7 @@ impl Manage {
                 "admin": false,
                 "rules": false,
             }))),
-            ("GET", ["agents"]) => store.provisioned(by).map(|v| ok(&v)).map_err(Error::from),
+            ("GET", ["agents"]) => store.provisioned(by).map(|v| ok(&v)),
             ("POST", ["agents", template, "clones"]) => parse_or_default::<CloneAgent>(body)
                 .and_then(|input| {
                     let ((name, token), policy) =
@@ -984,10 +989,8 @@ impl Manage {
     ) -> Result<Reply, Error> {
         match (method.as_str(), parts) {
             ("GET", ["provisioners"]) => store.provisioners(who).map(|v| ok(&v)),
-            ("POST", ["provisioners"]) => parse::<PutProvisioner>(body).and_then(|input| {
-                let name = input
-                    .name
-                    .ok_or_else(|| Error::Invalid("a provisioner token needs a name".into()))?;
+            ("POST", ["provisioners"]) => parse::<CreateProvisioner>(body).and_then(|input| {
+                let name = input.name;
                 let (token, policy) = store.create_provisioner(who, &name, &input.templates)?;
                 let mut reply = self.apply(
                     policy,
@@ -1000,7 +1003,7 @@ impl Manage {
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
-            ("PUT", ["provisioners", name]) => parse::<PutProvisioner>(body).and_then(|input| {
+            ("PUT", ["provisioners", name]) => parse::<SetProvisioner>(body).and_then(|input| {
                 let policy = store.set_provisioner(who, name, &input.templates)?;
                 Ok(self.apply(policy, &json!({ "name": name })))
             }),

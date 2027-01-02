@@ -73,11 +73,14 @@ asked for, and the same server may be reachable by another name or by its addres
   rule that names the template is a rule for the clone. None of that is copied: change the template and every
   clone changes with it, at its next request. Deleting the template deletes its clones. A clone cannot be changed
   apart from its template, cannot be cloned, and cannot be named in a rule; a template with clones cannot be
-  given to another owner. It is named `template-suffix`. It can be given a time to live, and is deleted within
-  about fifteen seconds of that time passing. An agent has at most 1024 clones.
+  given to another owner. It is named `template-suffix`, which like any agent's name is at most 64 characters.
+  It can be given a time to live: its token stops working the moment that time passes, and it is deleted within
+  about fifteen seconds after. A clone is its template's owner's and counts as one of their agents. An agent has
+  at most 1024 clones.
 - A **provisioner token** is an API token that can make clones of the templates an administrator gave it, list and
   delete those clones and replace their tokens. It can do nothing else: it sees no secret, rule, setting or
-  person, and no agent but those clones. Every clone it makes expires. A clone made by hand is not its to see
+  person, and no agent but those clones, of which it is shown the name, the template and the times and nothing
+  of what they are granted. Every clone it makes expires. A clone made by hand is not its to see
   or touch, and an agent that is a token's template cannot be given to another owner.
 - **Administrators** are users too: what they make is theirs. They also see and may change everything, and may
   give an agent or a secret to another owner, including the system.
@@ -117,7 +120,9 @@ that someone else's rule names.
 
 At the next request. An intercepted connection is judged again at each request. A passed-through connection, or a
 WebSocket inside an intercepted one, is judged again when the policy changes and closed if it is no longer
-allowed; a WebSocket opened with a secret is closed by any change to the policy.
+allowed; a WebSocket opened with a secret is also closed when what its agent holds changes: a secret it is
+granted, that secret's value, where it is sent or for which methods. A change that is about other agents leaves
+it open.
 
 ## Host patterns
 
@@ -141,7 +146,9 @@ check may refuse two patterns that no name fits both; write them apart.
 ## Limits
 
 - A secret has at most 16 bindings; an agent at most 32 secrets. Any number of agents may use one secret.
-- A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules.
+- A user who is not an administrator owns at most 1024 agents, 256 secrets and 256 rules. Clones count, whoever
+  made them.
+- There are at most 64 provisioner tokens, each with at most 64 templates.
 - A secret's value is at most 64 KiB; a binding's path 1024 bytes. A rule's description is at most 256 bytes, on
   one line.
 - An agent holds at most half of the proxy's connections (`max_connections`, 1024 by default).

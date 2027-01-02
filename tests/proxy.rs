@@ -79,8 +79,12 @@ impl Upstream {
                 };
                 let (acceptor, counter) = (acceptor.clone(), counter.clone());
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| {
-                        let response = echo(&req, &counter);
+                    let service = service_fn(move |mut req: Request<Incoming>| {
+                        let response = if req.headers().contains_key("upgrade") {
+                            switch(&mut req, &counter)
+                        } else {
+                            echo(&req, &counter)
+                        };
                         async move { Ok::<_, Infallible>(response) }
                     });
                     let builder =
@@ -90,7 +94,7 @@ impl Upstream {
                             return;
                         };
                         let _ = builder
-                            .serve_connection(TokioIo::new(stream), service)
+                            .serve_connection_with_upgrades(TokioIo::new(stream), service)
                             .await;
                     } else {
                         let _ = builder
@@ -114,6 +118,31 @@ impl Upstream {
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
+}
+
+/// Agrees to an upgrade, and from then on sends back whatever arrives. The answer
+/// says whether the request came with the secret.
+fn switch(req: &mut Request<Incoming>, hits: &AtomicUsize) -> Response<Full<Bytes>> {
+    hits.fetch_add(1, Ordering::SeqCst);
+    let keyed = req.headers().get("x-api-key").is_some_and(|v| v == CANARY);
+    let upgraded = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = upgraded.await else { return };
+        let mut io = TokioIo::new(upgraded);
+        let mut buf = [0u8; 64];
+        while let Ok(n) = io.read(&mut buf).await {
+            if n == 0 || io.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    });
+    Response::builder()
+        .status(101)
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("x-keyed", if keyed { "yes" } else { "no" })
+        .body(Full::new(Bytes::new()))
+        .unwrap()
 }
 
 /// Answers with a JSON description of the request, and reflects `x-api-key` in a
@@ -657,6 +686,67 @@ async fn manage(
     (status, serde_json::from_str(&text).unwrap_or_default())
 }
 
+/// An upgraded connection to the upstream, opened through the proxy as `name`.
+async fn websocket(
+    skeep: &Skeep,
+    port: u16,
+    name: &str,
+    token: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    use rustls_pki_types::pem::PemObject;
+    let target = format!("localhost:{port}");
+    let (stream, head) = skeep.tunnel(&target, Some((name, token))).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(skeep.ca_pem().as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let server = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server, stream)
+        .await
+        .unwrap();
+    let ask = format!(
+        "GET /socket HTTP/1.1\r\nHost: {target}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    tls.write_all(ask.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut byte))
+            .await
+            .expect("no answer to the upgrade")
+            .unwrap();
+        assert_eq!(n, 1, "closed before the upgrade was answered");
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).to_lowercase();
+    assert!(head.starts_with("http/1.1 101"), "{head}");
+    assert!(head.contains("x-keyed: yes"), "the secret went in: {head}");
+    assert!(!head.contains(&CANARY.to_lowercase()));
+    tls
+}
+
+/// Whether what is sent on an upgraded connection still comes back.
+async fn echoes(socket: &mut tokio_rustls::client::TlsStream<TcpStream>) -> bool {
+    if socket.write_all(b"ping").await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut buf)).await,
+        Ok(Ok(_))
+    ) && &buf == b"ping"
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
@@ -979,6 +1069,12 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     assert!(
         listed
             .iter()
+            .all(|a| a.get("secrets").is_none() && a.get("owner").is_none()),
+        "it is shown nothing of grants or owners"
+    );
+    assert!(
+        listed
+            .iter()
             .all(|a| a["template"] == "bot" && a["expires"].is_string())
     );
     for (method, path, body, want) in [
@@ -1012,6 +1108,12 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
             Method::POST,
             "provisioners",
             Some(json!({ "name": "more", "templates": ["other"] })),
+            403,
+        ),
+        (
+            Method::POST,
+            "agents/bot/copy",
+            Some(json!({ "name": "mine" })),
             403,
         ),
         (Method::POST, "agents/other/clones", None, 404),
@@ -1072,6 +1174,149 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         let (status, _) = manage(&base, admin, Method::DELETE, &path, None).await;
         assert_eq!(status, 200, "{name}");
     }
+
+    // A copy starts with what the original has and is its own agent.
+    let (status, copy) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents/bot/copy",
+        Some(json!({ "name": "bot-copy" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{copy}");
+    let copy_token = copy["token"].as_str().unwrap().to_string();
+    let response = named("bot-copy", &copy_token)
+        .get(&url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json(response).await["headers"]["x-api-key"], CANARY);
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot-copy",
+        Some(json!({ "secrets": [] })),
+    )
+    .await;
+    assert_eq!(status, 200, "a copy is changed on its own");
+    manage(&base, admin, Method::DELETE, "agents/bot-copy", None).await;
+
+    // A clone stops being an agent when its time passes, with no change made
+    // and nothing yet having deleted it.
+    let brief = json!({ "suffix": "brief", "expires_in": 2 });
+    let (status, made) = manage(&base, admin, Method::POST, "agents/bot/clones", Some(brief)).await;
+    assert_eq!(status, 201, "{made}");
+    let brief_token = made["token"].as_str().unwrap().to_string();
+    let response = named("bot-brief", &brief_token).get(&url).send().await;
+    assert_eq!(response.unwrap().status(), 200);
+    let did = |events: &serde_json::Value, name: &str| {
+        let events = events.as_array().unwrap();
+        events.iter().any(|e| e["agent"] == name)
+    };
+    let (_, events) = manage(&base, admin, Method::GET, "activity", None).await;
+    assert!(did(&events, "bot-brief"), "{events}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let hits = upstream.hits();
+    let late = named("bot-brief", &brief_token).get(&url).send().await;
+    assert!(
+        late.map_or(true, |r| r.status() != 200),
+        "an expired clone's token is dead"
+    );
+    assert_eq!(upstream.hits(), hits);
+    // Whoever takes its name next is not shown what it did.
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents",
+        Some(json!({ "name": "bot-brief" })),
+    )
+    .await;
+    assert_eq!(status, 201, "the name is free once its time has passed");
+    let (_, events) = manage(&base, admin, Method::GET, "activity", None).await;
+    assert!(!did(&events, "bot-brief"), "{events}");
+    manage(&base, admin, Method::DELETE, "agents/bot-brief", None).await;
+
+    // A WebSocket that was sent a secret stays open while other agents are made,
+    // cloned and deleted, and is closed when what its own agent holds changes.
+    let (status, made) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents",
+        Some(json!({ "name": "ws-bot", "secrets": ["api-key"] })),
+    )
+    .await;
+    assert_eq!(status, 201, "{made}");
+    let mut socket = websocket(&skeep, port, "ws-bot", made["token"].as_str().unwrap()).await;
+    assert!(echoes(&mut socket).await);
+    for (method, path, body) in [
+        (Method::POST, "agents", Some(json!({ "name": "passer-by" }))),
+        (
+            Method::POST,
+            "agents/bot/clones",
+            Some(json!({ "suffix": "ws" })),
+        ),
+        (Method::DELETE, "agents/bot-ws", None),
+        (Method::DELETE, "agents/passer-by", None),
+    ] {
+        let (status, answer) = manage(&base, admin, method, path, body).await;
+        assert!(status == 200 || status == 201, "{path}: {answer}");
+        assert!(echoes(&mut socket).await, "closed by {path}");
+    }
+    let binding = json!({ "host": "localhost", "port": port, "header": "x-api-key" });
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "secrets/api-key",
+        Some(json!({ "value": "another-value", "bindings": [binding] })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!echoes(&mut socket).await, "open after its secret changed");
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "secrets/api-key",
+        Some(json!({ "value": CANARY })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    manage(&base, admin, Method::DELETE, "agents/ws-bot", None).await;
+
+    // And it is deleted without anyone making a change: the timer does it.
+    let brief = json!({ "suffix": "swept", "expires_in": 1 });
+    let (status, _) = manage(&base, admin, Method::POST, "agents/bot/clones", Some(brief)).await;
+    assert_eq!(status, 201);
+    let mut swept = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (_, agents) = manage(&base, admin, Method::GET, "agents", None).await;
+        if !agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "bot-swept")
+        {
+            swept = true;
+            break;
+        }
+    }
+    assert!(swept, "the expired clone was never deleted");
+    let (_, audit) = manage(&base, admin, Method::GET, "audit", None).await;
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "expire agent" && a["target"] == "bot-swept"),
+        "{audit}"
+    );
     let response = agent(&new_token).get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
 

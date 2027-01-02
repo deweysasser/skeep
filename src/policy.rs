@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use aws_lc_rs::digest;
 use http::Method;
 use http::header::{HeaderName, HeaderValue};
 
@@ -31,6 +32,43 @@ pub struct Agent {
     /// May reach any public address.
     pub all_access: bool,
     pub secrets: Vec<Grant>,
+    /// When it stops being an agent, in seconds since 1970. Only a clone in a
+    /// store has one. It is checked here, each time the agent is looked up, so
+    /// that it holds whether or not anything has got round to deleting the agent.
+    pub expires: Option<i64>,
+}
+
+impl Agent {
+    /// Whether its time has passed.
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        self.expires
+            .is_some_and(|at| jiff::Timestamp::now().as_second() >= at)
+    }
+
+    /// A digest of everything a connection that was sent one of this agent's
+    /// secrets depends on: which secrets it holds and for which methods, their
+    /// values, and where each is sent. Two snapshots of an agent give the same
+    /// digest exactly when none of that changed between them.
+    #[must_use]
+    pub fn holding(&self) -> [u8; 32] {
+        let mut all = digest::Context::new(&digest::SHA256);
+        for grant in &self.secrets {
+            let secret = &grant.secret;
+            let said = format!(
+                "{:?}\0{:?}\0{:?}\0{}",
+                secret.name, grant.methods, secret.bindings, secret.any_address
+            );
+            // Each part with its length before it, so that no two lists of
+            // grants read as the same bytes.
+            all.update(&u64::try_from(said.len()).unwrap_or(u64::MAX).to_le_bytes());
+            all.update(said.as_bytes());
+            all.update(&secret.value.sha256());
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(all.finish().as_ref());
+        out
+    }
 }
 
 /// The use of one secret by one agent.
@@ -170,7 +208,8 @@ impl Policy {
     #[must_use]
     pub fn authenticate(&self, name: &str, token: &Secret) -> Option<Arc<Agent>> {
         match self.agents.get(name) {
-            Some(agent) if agent.token.matches(token) => Some(agent.clone()),
+            // The token is compared first, and whatever the time is.
+            Some(agent) if agent.token.matches(token) && !agent.expired() => Some(agent.clone()),
             Some(_) => None,
             None => {
                 let _ = TokenHash::ZERO.matches(token);
@@ -179,10 +218,11 @@ impl Policy {
         }
     }
 
-    /// The agent called `name`, as this snapshot has it.
+    /// The agent called `name`, as this snapshot has it. One whose time has
+    /// passed is not an agent any more, though the snapshot was made with it.
     #[must_use]
     pub fn agent(&self, name: &str) -> Option<Arc<Agent>> {
-        self.agents.get(name).cloned()
+        self.agents.get(name).filter(|a| !a.expired()).cloned()
     }
 
     #[must_use]
@@ -514,10 +554,47 @@ mod tests {
         })
     }
 
+    #[test]
+    fn what_an_agent_holds_changes_only_with_its_own_secrets() {
+        let one = secret("one", "api.example.com", 443, None);
+        let two = secret("two", "other.example.com", 443, None);
+        let held = agent("a", false, vec![one.clone()]).holding();
+        // The same grants again, and whether it may reach public sites, say the same.
+        assert_eq!(held, agent("a", true, vec![one.clone()]).holding());
+        assert_eq!(held, agent("b", false, vec![one.clone()]).holding());
+        // Another value, another place, another method, one more or one fewer do not.
+        let changed = Arc::new(SecretDef {
+            name: one.name.clone(),
+            value: Secret::new(b"another".to_vec()),
+            bindings: one.bindings.clone(),
+            any_address: one.any_address,
+        });
+        let moved = secret("one", "api.example.com", 8443, None);
+        let mut narrowed = agent("a", false, vec![one.clone()]);
+        narrowed.secrets[0].methods = Some(vec![Method::GET]);
+        for other in [
+            agent("a", false, vec![changed]),
+            agent("a", false, vec![moved]),
+            narrowed,
+            agent("a", false, vec![one.clone(), two]),
+            agent("a", false, vec![]),
+        ] {
+            assert_ne!(held, other.holding());
+        }
+        // Nor is one whose time has passed an agent.
+        let mut brief = agent("a", false, vec![one]);
+        assert!(!brief.expired());
+        brief.expires = Some(jiff::Timestamp::now().as_second() - 1);
+        assert!(brief.expired());
+        brief.expires = Some(jiff::Timestamp::now().as_second() + 60);
+        assert!(!brief.expired());
+    }
+
     fn agent(name: &str, all_access: bool, secrets: Vec<Arc<SecretDef>>) -> Agent {
         Agent {
             name: name.into(),
             token: TokenHash::of(&Secret::new(format!("token-{name}").into_bytes())),
+            expires: None,
             all_access,
             secrets: secrets
                 .into_iter()

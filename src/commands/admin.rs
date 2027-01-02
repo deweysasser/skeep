@@ -1407,6 +1407,59 @@ mod tests {
     }
 
     #[test]
+    fn the_clone_copy_and_provisioner_commands_read_their_arguments() {
+        #[derive(Parser)]
+        struct Agents {
+            #[command(subcommand)]
+            command: AgentCommand,
+        }
+        #[derive(Parser)]
+        struct Provisioners {
+            #[command(subcommand)]
+            command: ProvisionerCommand,
+        }
+        let agent = |line: &[&str]| Agents::try_parse_from(line).map(|a| a.command);
+        assert!(matches!(
+            agent(&["x", "clone", "dev"]),
+            Ok(AgentCommand::Clone { template, suffix: None, expires_in: None }) if template == "dev"
+        ));
+        assert!(matches!(
+            agent(&["x", "clone", "dev", "s1", "--expires-in", "60"]),
+            Ok(AgentCommand::Clone { suffix: Some(suffix), expires_in: Some(60), .. }) if suffix == "s1"
+        ));
+        assert!(agent(&["x", "clone"]).is_err());
+        assert!(agent(&["x", "clone", "dev", "s1", "--expires-in", "soon"]).is_err());
+        assert!(matches!(
+            agent(&["x", "copy", "dev", "dev2"]),
+            Ok(AgentCommand::Copy { from, name }) if from == "dev" && name == "dev2"
+        ));
+        assert!(agent(&["x", "copy", "dev"]).is_err());
+
+        let provisioner = |line: &[&str]| Provisioners::try_parse_from(line).map(|p| p.command);
+        assert!(matches!(
+            provisioner(&["x", "add", "ctl", "--template", "a", "--template", "b"]),
+            Ok(ProvisionerCommand::Add { name, templates }) if name == "ctl" && templates == ["a", "b"]
+        ));
+        assert!(
+            provisioner(&["x", "add", "ctl"]).is_err(),
+            "a template is needed"
+        );
+        assert!(provisioner(&["x", "set", "ctl"]).is_err());
+        assert!(matches!(
+            provisioner(&["x", "set", "ctl", "--template", "a"]),
+            Ok(ProvisionerCommand::Set { .. })
+        ));
+        assert!(matches!(
+            provisioner(&["x", "rm", "ctl"]),
+            Ok(ProvisionerCommand::Rm { .. })
+        ));
+        assert!(matches!(
+            provisioner(&["x", "list"]),
+            Ok(ProvisionerCommand::List)
+        ));
+    }
+
+    #[test]
     fn an_edit_keeps_what_it_was_not_given() {
         let mut rule = listed();
         assert!(edit(&["--description", "new"]).apply(&mut rule));

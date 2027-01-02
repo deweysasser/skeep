@@ -36,8 +36,9 @@ is trusted with everything: hiding a secret from an administrator is not a goal.
 - The API token is an administrator, is not tied to a person, and cannot yet be replaced except by replacing
   `data/admin-token` by hand.
 - A provisioner token makes as many clones of its templates as an agent may have (1024 each), each with the
-  template's whole access. It cannot be replaced, only deleted and made again. A clone that has expired goes on
-  working until the next sweep, at most about fifteen seconds.
+  template's whole access, up to what the template's owner may own: it can use up that person's agents. Nothing
+  limits how fast it asks, and each clone it makes or deletes is a line in the audit log. It cannot be replaced,
+  only deleted and made again.
 - Neither listener speaks TLS. An agent's token crosses the proxy listener in clear.
 - One agent can crowd the others: it can keep name lookups busy and fill the list of recent activity with its own.
 - A plain `http://` exchange that is under way is not cut short when the policy changes.

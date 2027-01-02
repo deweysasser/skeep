@@ -376,11 +376,6 @@ impl Shared {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// How many times the policy has changed.
-    fn version(&self) -> u64 {
-        *self.changed.borrow()
-    }
-
     /// The most recent events, newest first.
     #[must_use]
     pub fn activity(&self, limit: usize) -> Vec<Event> {
@@ -1260,9 +1255,6 @@ async fn forward(
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    // Read before the policy is: a change in between then shows as a newer version.
-    let version = tunnel.shared.version();
-
     let agent = match still_allowed(tunnel) {
         Ok(agent) => agent,
         Err(refusal) => return refusal,
@@ -1354,7 +1346,9 @@ async fn forward(
         .remove::<hyper::ext::ReasonPhrase>();
 
     if switching && let Some((_, client_side)) = upgrade {
-        let seen = (!injections.is_empty()).then_some(version);
+        // What the agent held when the secret went in, from the very snapshot
+        // the secret was taken from.
+        let seen = (!injections.is_empty()).then(|| held.holding());
         switch_protocols(&mut response, protocol, client_side, tunnel.clone(), seen);
     }
     if injections.is_empty() {
@@ -1549,18 +1543,23 @@ fn destination(
 /// Resolves, with the reason, once a relay on this tunnel must stop.
 ///
 /// A relay carries bytes with no request to judge, so it is judged when the policy
-/// changes. With `seen`, the policy version under which a secret was sent into the
-/// relayed connection, any later change at all ends it: what the secret is and who
-/// holds it may have changed, and the connection goes on using the old answer.
-async fn revoked(tunnel: &Tunnel, seen: Option<u64>) -> String {
+/// changes. With `seen`, what the agent held when a secret was sent into the
+/// relayed connection (`Agent::holding`), any change to that ends it: to the
+/// secrets it holds, their values, where they are sent or for which methods. The
+/// connection would otherwise go on using the old answer. A change that is not
+/// about this agent's secrets, such as another agent being made or deleted,
+/// leaves it open.
+async fn revoked(tunnel: &Tunnel, seen: Option<[u8; 32]>) -> String {
     let mut changes = tunnel.shared.changed.subscribe();
     loop {
-        let now = *changes.borrow_and_update();
-        if seen.is_some_and(|seen| seen != now) {
-            return "the policy changed under a connection carrying a secret".to_string();
-        }
-        if let Err(reason) = judge(tunnel) {
-            return reason;
+        changes.borrow_and_update();
+        match judge(tunnel) {
+            Err(reason) => return reason,
+            Ok(agent) if seen.is_some_and(|seen| seen != agent.holding()) => {
+                return "what the agent holds changed under a connection carrying a secret"
+                    .to_string();
+            }
+            Ok(_) => {}
         }
         if changes.changed().await.is_err() {
             return "the proxy is stopping".to_string();
@@ -1586,7 +1585,7 @@ fn switch_protocols(
     protocol: Option<HeaderValue>,
     client_side: hyper::upgrade::OnUpgrade,
     tunnel: Arc<Tunnel>,
-    seen: Option<u64>,
+    seen: Option<[u8; 32]>,
 ) {
     if let Some(protocol) = protocol {
         response.headers_mut().insert(header::UPGRADE, protocol);

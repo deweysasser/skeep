@@ -7,7 +7,7 @@ no OpenAPI document yet.
 
 - **With the API token**: `Authorization: Bearer <token>`. The token is in `data/admin-token`. It is an
   administrator and acts for the system.
-- **With a provisioner token**: the same header. It reaches four routes and no others; see
+- **With a provisioner token**: the same header. It reaches five routes and no others; see
   [Provisioner tokens](#provisioner-tokens).
 - **With a session**: the cookie a sign-in sets, plus the session's CSRF token in `X-CSRF-Token` on anything but
   `GET`. `GET /api/v1/session` gives the token.
@@ -127,7 +127,8 @@ nothing more:
 | Method and path | Body | Answer |
 | --- | --- | --- |
 | `POST agents/{template}/clones` | `suffix`, `expires_in` (seconds); both may be left out | `201` with `name`, `token`, `proxy`, `ca` |
-| `GET agents` | | the clones of its templates that a provisioner token made |
+| `GET session` | | `actor`, which is `provisioner:` and the token's name, and `via`, which is `provisioner` |
+| `GET agents` | | the clones of its templates that a provisioner token made: `name`, `template`, `created`, `expires` and nothing else |
 | `POST agents/{name}/token` | | a new token for one of those clones |
 | `DELETE agents/{name}` | | deletes one of those clones |
 

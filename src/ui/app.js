@@ -399,7 +399,8 @@ async function agents() {
   const [all, allRules, settings] = await Promise.all([
     api('GET', 'agents'), api('GET', 'rules'), api('GET', 'settings')]);
   const rows = all.map((a) => {
-    const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
+    // A clone's rules are the ones that name its template.
+    const own = allRules.filter((r) => r.agents && r.agents.includes(a.template || a.name)).length;
     return el('tr', {},
       el('td', { class: 'mono' }, link('/agents/' + encodeURIComponent(a.name), {}, () => open(a.name), a.name),
         a.template ? el('span', { class: 'muted' },
@@ -1108,7 +1109,8 @@ async function rules() {
       ? el('p', { class: 'wide muted' },
         'Filled in from the activity list and not saved yet. The name is the one the agent asked for: an allow ' +
         'rule for a name holds wherever that name leads, a private address included, so allow only a name whose ' +
-        'owner you trust.')
+        'owner you trust.' +
+        (drafted.clone ? ` ${drafted.clone} is a clone, so the rule is for its template and every clone of it.` : ''))
       : null,
     el('label', {}, 'Action', el('select', { name: 'action' }, choice('allow'), choice('deny'))),
     field('Host, *.domain, api*.domain or address range', {
@@ -1244,7 +1246,7 @@ async function provisioners() {
       'template\'s secrets and network access, and every clone made this way expires.'));
   return [
     el('h3', {}, 'Provisioner tokens'),
-    all.length ? table(['Token', 'Makes clones of', 'Clones', 'Created', ''], rows)
+    all.length ? table(['Token', 'Makes clones of', 'Clones of those', 'Created', ''], rows)
       : el('p', { class: 'muted' }, 'None yet.'),
     form,
   ];
@@ -1286,12 +1288,17 @@ function ruleLinks(text) {
 }
 
 async function activity() {
-  const all = await api('GET', 'activity?limit=1000');
+  const [all, known] = await Promise.all([api('GET', 'activity?limit=1000'), api('GET', 'agents')]);
+  // A rule names a clone's template, never the clone, and is then for every clone of it.
+  const clone = (name) => known.find((a) => a.name === name && a.template);
   // A line leads to the form for a rule or a secret about where it went, filled
   // in and not sent. The name on the line is whatever the agent asked for: it is
   // for the person to read before they approve it.
   const allow = (e) => show('Rules', null, {
-    rule: { action: 'allow', host: e.host, ports: [e.port], agents: [e.agent] },
+    rule: {
+      action: 'allow', host: e.host, ports: [e.port], agents: [(clone(e.agent) || { template: e.agent }).template],
+    },
+    clone: clone(e.agent) ? e.agent : null,
   });
   const inject = (e) => show('Secrets', null, {
     // A secret is only ever added inside TLS: a line of plain HTTP leads to the

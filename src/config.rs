@@ -298,6 +298,9 @@ pub struct RawAgent {
     pub all_access: Option<bool>,
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// When it stops being an agent. Only a store sets this; a file cannot.
+    #[serde(skip)]
+    pub expires: Option<i64>,
 }
 
 /// A network rule as written. Also its form in the API and in the store.
@@ -462,7 +465,8 @@ pub fn build_policy(
                     .with_context(|| format!("agent {name:?}"))?,
             );
         }
-        let agent_names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+        let agent_names: std::collections::HashSet<&str> =
+            agents.iter().map(|a| a.name.as_str()).collect();
 
         let mut rules = Vec::new();
         for (i, raw_rule) in raw_rules.into_iter().enumerate() {
@@ -680,6 +684,7 @@ fn load_agent(
         token,
         all_access: raw.all_access.unwrap_or(default_access),
         secrets: granted,
+        expires: raw.expires,
     })
 }
 
@@ -716,7 +721,7 @@ pub fn rule_target(raw: &RawRule) -> anyhow::Result<Target> {
     Ok(target)
 }
 
-fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
+fn load_rule(raw: RawRule, agent_names: &std::collections::HashSet<&str>) -> anyhow::Result<Rule> {
     let target = rule_target(&raw)?;
     if raw.users.is_some() || raw.groups.is_some() {
         bail!("a rule names users or groups only in a store");
@@ -726,7 +731,7 @@ fn load_rule(raw: RawRule, agent_names: &[&str]) -> anyhow::Result<Rule> {
             bail!("agents must not be empty; leave it out for every agent");
         }
         // A misspelt name would make a deny rule apply to nobody.
-        if let Some(unknown) = agents.iter().find(|a| !agent_names.contains(&a.as_str())) {
+        if let Some(unknown) = agents.iter().find(|a| !agent_names.contains(a.as_str())) {
             bail!("names agent {unknown:?}, which is not defined");
         }
     }
