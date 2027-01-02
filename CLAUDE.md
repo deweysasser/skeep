@@ -105,6 +105,12 @@ Things that are easy to get wrong here:
   template. Do not copy any of that onto the clone's row, and keep every change to a clone's grants, owner or
   rules refused (`not_a_clone`, `may_make_rule`): a clone that can differ from its template is a second agent
   to manage.
+- A provisioner token is not a `Who`. `Manage::answer` sends it to `provisioned` before anything else, and the
+  store's four functions for it (`provision`, `provisioned`, `unprovision`, `reissue`) each read its templates
+  again and check the agent against them before acting. Do not give it a `Who`, and do not add a route for it
+  to `api`: a `Who` with no user and no admin flag sees everything (`scope`).
+- Only a clone expires. `expire_in` deletes those whose time has passed at the start of every change, when the
+  store opens, and from the timer in `Manage::expire`; the policy is never built with one still in it after that.
 - A rule is changed in place (`put_rule`) only by someone who may delete the old rule and may make the new one:
   both checks, `rule_to_change` and `may_make_rule`. It stays its owner's only when the owner is who changes it;
   otherwise it is the system's, and a system rule never becomes a person's. The guard against a change that

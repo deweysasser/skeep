@@ -79,7 +79,7 @@ curl https://example.org/              # refused, unless a rule or "public sites
 The proxy, the store, the API, the command line, the web UI and users with OIDC sign-in work and are tested. It
 has had a security review and fuzzing, and has not yet been run by anyone but its author.
 
-Not built yet: more than one API token; TLS on the listeners themselves (put a reverse proxy in front of the
+Not built yet: more than one administrator API token; TLS on the listeners themselves (put a reverse proxy in front of the
 management listener when it is not on loopback); 1Password and OAuth as sources of secrets; an OpenAPI document.
 The [security model](docs/security.md) has the full list.
 

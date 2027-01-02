@@ -865,8 +865,8 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         &base,
         admin,
         Method::POST,
-        "agents/bot/clone",
-        Some(json!({ "name": "bot-2" })),
+        "agents/bot/clones",
+        Some(json!({ "suffix": "2" })),
     )
     .await;
     assert_eq!(status, 201, "{clone}");
@@ -917,21 +917,161 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         &base,
         admin,
         Method::POST,
-        "agents/bot/clone",
-        Some(json!({ "name": "bot-2" })),
+        "agents/bot/clones",
+        Some(json!({ "suffix": "2" })),
     )
     .await;
     assert_eq!(status, 409, "{answer}");
     let (status, _) = manage(&base, admin, Method::DELETE, "agents/bot-2", None).await;
     assert_eq!(status, 200);
     assert!(
-        agent(&clone_token).get(&url).send().await.is_err(),
-        "a clone's token is not the original's"
-    );
-    assert!(
         named("bot-2", &clone_token).get(&url).send().await.is_err(),
         "a deleted clone's token is dead"
     );
+
+    // A provisioner token makes, lists and deletes clones of its templates. It
+    // is not an administrator's token, and everything else is closed to it.
+    manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents",
+        Some(json!({ "name": "other" })),
+    )
+    .await;
+    let (status, made) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "provisioners",
+        Some(json!({ "name": "controller", "templates": ["bot"] })),
+    )
+    .await;
+    assert_eq!(status, 201, "{made}");
+    let provisioner_token = made["token"].as_str().unwrap().to_string();
+    let provisioner = Some(provisioner_token.as_str());
+    let (status, session) = manage(
+        &base,
+        provisioner,
+        Method::POST,
+        "agents/bot/clones",
+        Some(json!({ "suffix": "s1", "expires_in": 600 })),
+    )
+    .await;
+    assert_eq!(status, 201, "{session}");
+    assert_eq!(session["name"], "bot-s1");
+    let session_token = session["token"].as_str().unwrap().to_string();
+    let response = named("bot-s1", &session_token)
+        .get(&url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json(response).await["headers"]["x-api-key"], CANARY);
+    // With no body at all it is given a name, and a day to live.
+    let (status, unnamed) =
+        manage(&base, provisioner, Method::POST, "agents/bot/clones", None).await;
+    assert_eq!(status, 201, "{unnamed}");
+    let (status, listed) = manage(&base, provisioner, Method::GET, "agents", None).await;
+    assert_eq!(status, 200);
+    let listed = listed.as_array().unwrap().clone();
+    assert_eq!(listed.len(), 2, "only the clones of its template");
+    assert!(
+        listed
+            .iter()
+            .all(|a| a["template"] == "bot" && a["expires"].is_string())
+    );
+    for (method, path, body, want) in [
+        (Method::GET, "secrets", None, 403),
+        (Method::GET, "rules", None, 403),
+        (Method::GET, "audit", None, 403),
+        (Method::GET, "status", None, 403),
+        (Method::GET, "settings", None, 403),
+        (Method::GET, "users", None, 403),
+        (Method::GET, "provisioners", None, 403),
+        (Method::POST, "agents", Some(json!({ "name": "mine" })), 403),
+        (
+            Method::PUT,
+            "agents/bot",
+            Some(json!({ "access": "yes" })),
+            403,
+        ),
+        (
+            Method::PUT,
+            "agents/bot-s1",
+            Some(json!({ "access": "yes" })),
+            403,
+        ),
+        (
+            Method::PUT,
+            "secrets/api-key",
+            Some(json!({ "value": "x" })),
+            403,
+        ),
+        (
+            Method::POST,
+            "provisioners",
+            Some(json!({ "name": "more", "templates": ["other"] })),
+            403,
+        ),
+        (Method::POST, "agents/other/clones", None, 404),
+        (Method::POST, "agents/bot-s1/clones", None, 404),
+        (Method::DELETE, "agents/bot", None, 404),
+        (Method::DELETE, "agents/other", None, 404),
+        (Method::POST, "agents/bot/token", None, 404),
+        (Method::POST, "agents/other/token", None, 404),
+    ] {
+        let (status, answer) = manage(&base, provisioner, method.clone(), path, body).await;
+        assert_eq!(status, want, "{method} {path}: {answer}");
+        assert!(!answer.to_string().contains(CANARY), "{path}: {answer}");
+    }
+    let (_, agents) = manage(&base, admin, Method::GET, "agents", None).await;
+    assert_eq!(agents.as_array().unwrap().len(), 4, "{agents}");
+    // It replaces a clone's token and deletes a clone.
+    let (status, reissued) = manage(
+        &base,
+        provisioner,
+        Method::POST,
+        "agents/bot-s1/token",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{reissued}");
+    assert!(
+        named("bot-s1", &session_token)
+            .get(&url)
+            .send()
+            .await
+            .is_err(),
+        "the clone's old token is dead"
+    );
+    let reissued = reissued["token"].as_str().unwrap().to_string();
+    let response = named("bot-s1", &reissued).get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let (status, _) = manage(&base, provisioner, Method::DELETE, "agents/bot-s1", None).await;
+    assert_eq!(status, 200);
+    assert!(named("bot-s1", &reissued).get(&url).send().await.is_err());
+    // Once deleted, the token is no one's.
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::DELETE,
+        "provisioners/controller",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        manage(&base, provisioner, Method::GET, "agents", None)
+            .await
+            .0,
+        401
+    );
+    for name in [unnamed["name"].as_str().unwrap(), "other"] {
+        let path = format!("agents/{name}");
+        let (status, _) = manage(&base, admin, Method::DELETE, &path, None).await;
+        assert_eq!(status, 200, "{name}");
+    }
     let response = agent(&new_token).get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
 

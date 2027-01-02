@@ -33,7 +33,7 @@ use crate::oidc::Oidc;
 use crate::policy::Policy;
 use crate::proxy::Shared;
 use crate::secret::{Secret, TokenHash, generate_token};
-use crate::store::{Error, Store, Who};
+use crate::store::{Error, Provisioner, Store, Who};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -48,6 +48,8 @@ const MAX_SESSIONS: usize = 1024;
 const MAX_SESSIONS_EACH: usize = 8;
 /// Time allowed for a request's body to arrive once its head has.
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often clones whose time has passed are deleted.
+const EXPIRY_SWEEP: Duration = Duration::from_secs(15);
 const SESSION_COOKIE: &str = "skeep_session";
 const LOGIN_COOKIE: &str = "skeep_login";
 
@@ -176,7 +178,12 @@ impl Person {
 
 /// Who is calling the API.
 struct Caller {
-    who: Who,
+    /// The name written to the logs.
+    actor: String,
+    /// A person or an API token. `None` is the holder of a provisioner token,
+    /// who is answered by `provisioned` and reaches nothing else.
+    who: Option<Who>,
+    provisioner: Option<Provisioner>,
     /// Set for a signed-in person: the key of their session, its CSRF token, and
     /// who they are.
     session: Option<(String, String, Person)>,
@@ -200,11 +207,22 @@ struct CreateAgent {
     secrets: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct CloneAgent {
-    /// The name of the new agent.
-    name: String,
+    /// The clone is named `template-suffix`. Left out, it is given a random one.
+    suffix: Option<String>,
+    /// Seconds until the clone is deleted. Left out, it is not, unless it was
+    /// made with a provisioner token.
+    expires_in: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutProvisioner {
+    /// Needed to make one; the address says it when changing one.
+    name: Option<String>,
+    templates: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +284,7 @@ impl Manage {
     /// Serves the API from `listener` until `cancel` is cancelled.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, cancel: CancellationToken) {
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        tokio::spawn(self.clone().expire(cancel.clone()));
         loop {
             let slot = tokio::select! {
                 () = cancel.cancelled() => return,
@@ -338,7 +357,7 @@ impl Manage {
                     .matches(&Secret::new(sent.to_vec()))
             });
             if !right {
-                tracing::warn!(peer = %peer, actor = caller.who.actor, "Rejected a change without its CSRF token");
+                tracing::warn!(peer = %peer, actor = caller.actor, "Rejected a change without its CSRF token");
                 return finish(error(
                     StatusCode::FORBIDDEN,
                     "the CSRF token is missing or wrong",
@@ -347,7 +366,7 @@ impl Manage {
         }
         let body = Limited::new(req.into_body(), MAX_BODY_BYTES);
         // The body is read only for an authenticated caller, and without the store held.
-        let actor = caller.who.actor.clone();
+        let actor = caller.actor.clone();
         // A body that never arrives must not hold the connection, and with it one
         // of the listener's few slots.
         let Ok(body) = tokio::time::timeout(BODY_TIMEOUT, body.collect()).await else {
@@ -382,6 +401,37 @@ impl Manage {
         finish(reply)
     }
 
+    /// Deletes clones whose time has passed, every little while, until `cancel`.
+    async fn expire(self: Arc<Self>, cancel: CancellationToken) {
+        let mut tick = tokio::time::interval(EXPIRY_SWEEP);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let manage = self.clone();
+            let swept = tokio::task::spawn_blocking(move || {
+                let mut store = manage
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Given to the proxy with the store still held, as every change is.
+                match store.expire() {
+                    Ok(Some(policy)) => manage.shared.set_policy(policy),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!(error = format!("{e:#}"), "Expiring clones failed");
+                    }
+                }
+            })
+            .await;
+            if swept.is_err() {
+                tracing::error!("Expiring clones failed");
+            }
+        }
+    }
+
     /// Who sent this request: the owner of an API token, or a signed-in person.
     async fn caller(self: Arc<Self>, req: &Request<Incoming>) -> Option<Caller> {
         let bearer = req
@@ -392,17 +442,29 @@ impl Manage {
         if let Some(token) = bearer {
             // The store is a database on disk; it is not asked from a runtime thread.
             let manage = self.clone();
-            let actor = tokio::task::spawn_blocking(move || {
-                manage
+            // Both kinds of token are looked for, whichever it turns out to be.
+            let (api, provisioner) = tokio::task::spawn_blocking(move || {
+                let store = manage
                     .store
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .api_token(&token)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (store.api_token(&token), store.provisioner(&token))
             })
             .await
-            .ok()??;
+            .ok()?;
+            if let Some(actor) = api {
+                return Some(Caller {
+                    actor: actor.clone(),
+                    who: Some(Who::system(actor)),
+                    provisioner: None,
+                    session: None,
+                });
+            }
+            let provisioner = provisioner?;
             return Some(Caller {
-                who: Who::system(actor),
+                actor: provisioner.actor(),
+                who: None,
+                provisioner: Some(provisioner),
                 session: None,
             });
         }
@@ -413,8 +475,11 @@ impl Manage {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sessions.retain(|_, s| s.expires > Instant::now());
         let session = sessions.get(&key)?;
+        let who = session.person.who();
         Some(Caller {
-            who: session.person.who(),
+            actor: who.actor.clone(),
+            who: Some(who),
+            provisioner: None,
             session: Some((
                 key,
                 String::from_utf8_lossy(session.csrf.expose()).into_owned(),
@@ -640,8 +705,9 @@ impl Manage {
     /// CSRF token, so that another site cannot sign a person out.
     async fn logout(self: &Arc<Self>, req: &Request<Incoming>) -> Reply {
         let Some(Caller {
-            who: Who { actor, .. },
+            actor,
             session: Some((key, csrf, _)),
+            ..
         }) = self.clone().caller(req).await
         else {
             return error(StatusCode::UNAUTHORIZED, "no one is signed in");
@@ -697,6 +763,13 @@ impl Manage {
         query: &str,
         body: &[u8],
     ) -> Reply {
+        // A provisioner token is answered here and goes no further.
+        let Some(who) = &caller.who else {
+            return match &caller.provisioner {
+                Some(by) => self.provisioned(store, by, method, path, body),
+                None => error(StatusCode::FORBIDDEN, "not allowed"),
+            };
+        };
         let mut rules = true;
         if let Some((key, csrf, person)) = &caller.session {
             // A person's standing is read on every request, so that shutting them
@@ -721,7 +794,7 @@ impl Manage {
             rules = person.admin || user.rules;
             if path == "/api/v1/session" && method == Method::GET {
                 return ok(&json!({
-                    "actor": caller.who.actor,
+                    "actor": caller.actor,
                     "via": "oidc",
                     "csrf": csrf,
                     "user": { "id": person.id, "label": person.label, "name": person.name },
@@ -732,7 +805,7 @@ impl Manage {
         } else if path == "/api/v1/session" && method == Method::GET {
             // An API token is an administrator and nothing else.
             return ok(&json!({
-                "actor": caller.who.actor,
+                "actor": caller.actor,
                 "via": "token",
                 "csrf": null,
                 "user": null,
@@ -740,7 +813,53 @@ impl Manage {
                 "rules": rules,
             }));
         }
-        self.api(store, &caller.who, method, path, query, body)
+        self.api(store, who, method, path, query, body)
+    }
+
+    /// Everything a provisioner token may do: make a clone of one of its
+    /// templates, list those clones, delete one, and replace one's token. Any
+    /// other request is refused here, before it is read as anything else.
+    fn provisioned(
+        &self,
+        store: &mut Store,
+        by: &Provisioner,
+        method: &Method,
+        path: &str,
+        body: &[u8],
+    ) -> Reply {
+        let rest = path.strip_prefix("/api/v1/").unwrap_or_default();
+        let parts: Vec<&str> = rest.split('/').collect();
+        let result: Result<Reply, Error> = match (method.as_str(), parts.as_slice()) {
+            ("GET", ["session"]) => Ok(ok(&json!({
+                "actor": by.actor(),
+                "via": "provisioner",
+                "csrf": null,
+                "user": null,
+                "admin": false,
+                "rules": false,
+            }))),
+            ("GET", ["agents"]) => store.provisioned(by).map(|v| ok(&v)).map_err(Error::from),
+            ("POST", ["agents", template, "clones"]) => parse_or_default::<CloneAgent>(body)
+                .and_then(|input| {
+                    let ((name, token), policy) =
+                        store.provision(by, template, input.suffix.as_deref(), input.expires_in)?;
+                    let mut reply = self.apply(policy, &self.credentials(store, &name, &token));
+                    *reply.status_mut() = StatusCode::CREATED;
+                    Ok(reply)
+                }),
+            ("POST", ["agents", name, "token"]) => store
+                .reissue(by, name)
+                .map(|(token, policy)| self.apply(policy, &self.credentials(store, name, &token))),
+            ("DELETE", ["agents", name]) => store
+                .unprovision(by, name)
+                .map(|policy| self.apply(policy, &json!({}))),
+            _ => Err(Error::Forbidden(
+                "a provisioner token makes, lists and deletes clones of its templates, \
+                 and nothing else"
+                    .into(),
+            )),
+        };
+        result.unwrap_or_else(refusal)
     }
 
     fn api(
@@ -816,12 +935,19 @@ impl Manage {
                 self.shared.replace(policy, |agent| agent == *name);
                 Ok(ok(&json!({ "name": name })))
             }),
-            ("POST", ["agents", name, "clone"]) => parse::<CloneAgent>(body).and_then(|input| {
-                let (token, policy) = store.clone_agent(who, name, &input.name)?;
-                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
-                *reply.status_mut() = StatusCode::CREATED;
-                Ok(reply)
-            }),
+            ("POST", ["agents", template, "clones"]) => parse_or_default::<CloneAgent>(body)
+                .and_then(|input| {
+                    let ((name, token), policy) = store.clone_agent(
+                        who,
+                        template,
+                        input.suffix.as_deref(),
+                        input.expires_in,
+                    )?;
+                    let mut reply = self.apply(policy, &self.credentials(store, &name, &token));
+                    *reply.status_mut() = StatusCode::CREATED;
+                    Ok(reply)
+                }),
+            (_, ["provisioners", ..]) => self.provisioners(store, who, method, &parts, body),
             ("POST", ["agents", name, "token"]) => store
                 .rotate_agent_token(who, name)
                 .map(|(token, policy)| self.apply(policy, &self.credentials(store, name, &token))),
@@ -831,21 +957,45 @@ impl Manage {
             _ => self.more(store, who, method, &parts, body, (limit, before)),
         };
 
-        result.unwrap_or_else(|e| match e {
-            Error::NotFound(what) => {
-                error(StatusCode::NOT_FOUND, &format!("{what} does not exist"))
-            }
-            Error::Exists(what) => error(StatusCode::CONFLICT, &format!("{what} already exists")),
-            Error::Invalid(why) => error(StatusCode::BAD_REQUEST, &why),
-            Error::Forbidden(why) => error(StatusCode::FORBIDDEN, &why),
-            Error::Internal(e) => {
-                tracing::error!(error = format!("{e:#}"), "A management request failed");
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "the store failed; see the log",
-                )
-            }
-        })
+        result.unwrap_or_else(refusal)
+    }
+
+    /// The routes by which an administrator manages provisioner tokens.
+    fn provisioners(
+        &self,
+        store: &mut Store,
+        who: &Who,
+        method: &Method,
+        parts: &[&str],
+        body: &[u8],
+    ) -> Result<Reply, Error> {
+        match (method.as_str(), parts) {
+            ("GET", ["provisioners"]) => store.provisioners(who).map(|v| ok(&v)),
+            ("POST", ["provisioners"]) => parse::<PutProvisioner>(body).and_then(|input| {
+                let name = input
+                    .name
+                    .ok_or_else(|| Error::Invalid("a provisioner token needs a name".into()))?;
+                let (token, policy) = store.create_provisioner(who, &name, &input.templates)?;
+                let mut reply = self.apply(
+                    policy,
+                    &json!({
+                        "name": name,
+                        "token": String::from_utf8_lossy(token.expose()),
+                        "templates": input.templates,
+                    }),
+                );
+                *reply.status_mut() = StatusCode::CREATED;
+                Ok(reply)
+            }),
+            ("PUT", ["provisioners", name]) => parse::<PutProvisioner>(body).and_then(|input| {
+                let policy = store.set_provisioner(who, name, &input.templates)?;
+                Ok(self.apply(policy, &json!({ "name": name })))
+            }),
+            ("DELETE", ["provisioners", name]) => store
+                .delete_provisioner(who, name)
+                .map(|policy| self.apply(policy, &json!({}))),
+            _ => Err(Error::NotFound("that path and method".into())),
+        }
     }
 
     /// The routes for users, settings, rules and the two logs.
@@ -1028,6 +1178,32 @@ impl Manage {
             "ca": "/ca.pem",
         })
     }
+}
+
+/// Why a change was not made, as the caller is told it.
+fn refusal(e: Error) -> Reply {
+    match e {
+        Error::NotFound(what) => error(StatusCode::NOT_FOUND, &format!("{what} does not exist")),
+        Error::Exists(what) => error(StatusCode::CONFLICT, &format!("{what} already exists")),
+        Error::Invalid(why) => error(StatusCode::BAD_REQUEST, &why),
+        Error::Forbidden(why) => error(StatusCode::FORBIDDEN, &why),
+        Error::Internal(e) => {
+            tracing::error!(error = format!("{e:#}"), "A management request failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the store failed; see the log",
+            )
+        }
+    }
+}
+
+/// As [`parse`], for a request whose every field may be left out: no body at all
+/// is a body with none of them.
+fn parse_or_default<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> Result<T, Error> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    parse(body)
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> {

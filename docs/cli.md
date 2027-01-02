@@ -55,7 +55,7 @@ or through the API.
 skeep agent list
 skeep agent add NAME [--all-access] [--secret GRANT]...      # prints the token, once
 skeep agent set NAME [--all-access yes|no|default] [--secret GRANT]... [--no-secrets]
-skeep agent clone TEMPLATE NAME                              # a clone of TEMPLATE; prints its token, once
+skeep agent clone TEMPLATE [SUFFIX] [--expires-in SECONDS]   # TEMPLATE-SUFFIX; prints its token, once
 skeep agent token NAME                                       # replaces the token
 skeep agent owner NAME ID|system
 skeep agent rm NAME
@@ -65,7 +65,21 @@ A `GRANT` is `NAME` (every method), `NAME:read`, `NAME:write`, `NAME:GET,POST` o
 (`NAME!`, `NAME:read!`) makes a grant that stays whatever the agent's owner holds; only an administrator may.
 
 A clone has a name and a token of its own. Everything else is its template's: `agent set` and `agent owner` refuse
-a clone, and no rule names one. `agent list` shows it with its template's access and grants.
+a clone, and no rule names one. `agent list` shows it with its template's access and grants. With no `SUFFIX` it
+is given a random one. With `--expires-in` it is deleted when that many seconds have passed, 30 days at most.
+
+### Provisioner tokens
+
+```bash
+skeep provisioner list
+skeep provisioner add NAME --template AGENT...               # prints the token, once
+skeep provisioner set NAME --template AGENT...               # replaces its templates
+skeep provisioner rm NAME
+```
+
+A provisioner token is an API token for a program that makes clones. It may clone the templates it is given, list
+and delete those clones and replace their tokens, and nothing else; [the API page](api.md#provisioner-tokens) has
+its routes. Only an administrator manages them.
 `--secret` on `set` replaces the whole set of grants.
 
 ### Settings

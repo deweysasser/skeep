@@ -10,6 +10,7 @@
 //! value copied to another row does not open. Values leave the store only inside a
 //! [`Policy`]; nothing here returns one to a caller.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
@@ -85,6 +86,16 @@ CREATE TABLE IF NOT EXISTS api_token (
     sha256  TEXT NOT NULL,
     created TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provisioner (
+    name    TEXT PRIMARY KEY,
+    sha256  TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provisioner_template (
+    provisioner TEXT NOT NULL REFERENCES provisioner(name) ON DELETE CASCADE,
+    template    TEXT NOT NULL REFERENCES agent(name) ON DELETE CASCADE,
+    PRIMARY KEY (provisioner, template)
+);
 CREATE TABLE IF NOT EXISTS audit (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     time   TEXT NOT NULL,
@@ -113,6 +124,16 @@ const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_OWNED_AGENTS: i64 = 1024;
 const MAX_OWNED: i64 = 256;
 const MAX_RULE_NAMES: usize = 256;
+/// The most clones one agent may have. A rule that names a template is a rule
+/// for each of its clones, and every change builds the policy for all of them.
+const MAX_CLONES: i64 = 1024;
+/// The longest a clone may be given to live, and how long one made with a
+/// provisioner token lives when the request does not say.
+const MAX_EXPIRY_SECS: i64 = 30 * 24 * 60 * 60;
+const PROVISIONED_EXPIRY_SECS: i64 = 24 * 60 * 60;
+/// The most provisioner tokens, and the most templates one may be given.
+const MAX_PROVISIONERS: i64 = 64;
+const MAX_TEMPLATES: usize = 64;
 /// Groups kept for one user, or one secret, and the longest name of one.
 use crate::oidc::{MAX_GROUP_BYTES, MAX_GROUPS};
 
@@ -271,6 +292,40 @@ pub struct AgentView {
     /// The agent this is a clone of. Its access and secrets are that agent's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// When a clone is deleted, if it is to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+/// The holder of a provisioner token: a program that may make clones of the
+/// templates the token was given, delete them and replace their tokens, and
+/// nothing else. It is not a [`Who`], so that nothing written for a user or an
+/// administrator can be reached with one.
+#[derive(Debug, Clone)]
+pub struct Provisioner {
+    name: String,
+}
+
+impl Provisioner {
+    /// The name written to the audit log and the request log.
+    #[must_use]
+    pub fn actor(&self) -> String {
+        format!("provisioner:{}", self.name)
+    }
+
+    /// The standing its few changes are made with, once each has been checked
+    /// against its templates. Nothing outside this file can get one.
+    fn who(&self) -> Who {
+        Who::system(self.actor())
+    }
+}
+
+/// A provisioner token as the API shows it. The token is not stored.
+#[derive(Debug, Serialize)]
+pub struct ProvisionerView {
+    pub name: String,
+    pub created: String,
+    pub templates: Vec<String>,
 }
 
 /// A rule and the id it is deleted by.
@@ -331,6 +386,7 @@ impl Store {
                 "template",
                 "TEXT REFERENCES agent(name) ON DELETE CASCADE",
             ),
+            ("agent", "expires", "INTEGER"),
             ("secret", "owner", OWNER),
             ("secret", "shared", "INTEGER NOT NULL DEFAULT 0"),
             ("rule", "owner", OWNER),
@@ -346,12 +402,15 @@ impl Store {
                 ))?;
             }
         }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS agent_template ON agent(template)")?;
         let mut store = Self {
             db,
             key,
             dir: dir.to_path_buf(),
         };
         store.bootstrap()?;
+        // Nothing that expired while skeep was not running is in the first policy.
+        store.sweep()?;
         Ok(store)
     }
 
@@ -415,6 +474,36 @@ impl Store {
         load_policy(&self.db, &self.key)
     }
 
+    /// Deletes the clones whose time has passed, and says whether there were any.
+    fn sweep(&mut self) -> anyhow::Result<bool> {
+        let due: bool = self
+            .db
+            .prepare("SELECT 1 FROM agent WHERE expires IS NOT NULL AND expires <= ?1")?
+            .exists(params![now_secs()])?;
+        if !due {
+            return Ok(false);
+        }
+        let tx = self.db.transaction()?;
+        expire_in(&tx).map_err(internal)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Deletes the clones whose time has passed. Gives the policy without them, or
+    /// `None` when none had expired. It is called on a timer: a clone is gone
+    /// within one turn of that timer after it expires, and at once on any change.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read or written.
+    pub fn expire(&mut self) -> anyhow::Result<Option<Policy>> {
+        if self.sweep()? {
+            Ok(Some(self.policy()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Runs `change`, checks the policy that results, records it in the audit log and
     /// commits. On any failure nothing is changed.
     fn change<T>(
@@ -426,6 +515,7 @@ impl Store {
         change: impl FnOnce(&Transaction<'_>, &LessSafeKey) -> Result<T, Error>,
     ) -> Result<(T, Policy), Error> {
         let tx = self.db.transaction()?;
+        expire_in(&tx)?;
         let value = change(&tx, &self.key)?;
         prune_grants(&tx)?;
         let policy = match load_policy(&tx, &self.key) {
@@ -605,12 +695,15 @@ impl Store {
         })
     }
 
-    /// Makes a clone of `from` and returns its token. A clone is an agent with a
-    /// name and a token of its own and nothing else of its own: its owner, its
-    /// answer about public addresses and its grants are its template's, and a rule
-    /// that names the template is a rule for it too. It keeps no copy of any of
-    /// that, so a change to the template is a change to every clone of it, and
-    /// deleting the template deletes them.
+    /// Makes a clone of `from` and returns its name and its token. A clone is an
+    /// agent with a name and a token of its own and nothing else of its own: its
+    /// owner, its answer about public addresses and its grants are its template's,
+    /// and a rule that names the template is a rule for it too. It keeps no copy
+    /// of any of that, so a change to the template is a change to every clone of
+    /// it, and deleting the template deletes them.
+    ///
+    /// It is named `from-suffix`; with no suffix it is given a random one. With
+    /// `expires_in`, in seconds, it is deleted when that time has passed.
     ///
     /// Whoever may change an agent may clone it. A clone gives its owner nothing
     /// the template's token did not, and loses what the template loses.
@@ -622,20 +715,59 @@ impl Store {
         &mut self,
         who: &Who,
         from: &str,
-        name: &str,
-    ) -> Result<(Secret, Policy), Error> {
-        let detail = format!("of {from:?}");
-        self.change(who, "clone agent", name, &detail, |tx, _| {
+        suffix: Option<&str>,
+        expires_in: Option<i64>,
+    ) -> Result<((String, Secret), Policy), Error> {
+        let suffix = match suffix {
+            Some(suffix) => suffix.to_string(),
+            None => random_suffix()?,
+        };
+        // The whole name is checked when the policy is built. This keeps what is
+        // written to the audit log below to a name's own characters.
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(Error::Invalid(
+                "a suffix is letters, digits, '.', '_' and '-'".into(),
+            ));
+        }
+        let expires = match expires_in {
+            Some(secs) if (1..=MAX_EXPIRY_SECS).contains(&secs) => Some(now_secs() + secs),
+            Some(_) => {
+                return Err(Error::Invalid(format!(
+                    "expires_in is from 1 to {MAX_EXPIRY_SECS} seconds"
+                )));
+            }
+            None => None,
+        };
+        let name = format!("{from}-{suffix}");
+        let detail = format!(
+            "of {from:?}{}",
+            expires_in.map_or_else(String::new, |secs| format!(", for {secs} seconds"))
+        );
+        self.change(who, "clone agent", &name, &detail, |tx, _| {
             own_agent(tx, who, from)?;
             if let Some(template) = template_of(tx, from)? {
                 return Err(Error::Invalid(format!(
                     "agent {from:?} is a clone of {template:?}; clone that"
                 )));
             }
-            if exists(tx, "agent", name)? {
+            if exists(tx, "agent", &name)? {
                 return Err(Error::Exists(format!("agent {name:?}")));
             }
             within_quota(tx, who, "agent")?;
+            let clones: i64 = tx.query_row(
+                "SELECT count(*) FROM agent WHERE template = ?1",
+                params![from],
+                |r| r.get(0),
+            )?;
+            if clones >= MAX_CLONES {
+                return Err(Error::Invalid(format!(
+                    "agent {from:?} has {MAX_CLONES} clones, which is the most one may"
+                )));
+            }
             let owner: Option<String> = tx.query_row(
                 "SELECT owner FROM agent WHERE name = ?1",
                 params![from],
@@ -644,12 +776,207 @@ impl Store {
             let token = generate_token()?;
             // Its own answer about access is never read; it says no.
             tx.execute(
-                "INSERT INTO agent (name, token_sha256, all_access, created, owner, template) \
-                 VALUES (?1, ?2, 0, ?3, ?4, ?5)",
-                params![name, TokenHash::of(&token).to_hex(), now(), owner, from],
+                "INSERT INTO agent \
+                 (name, token_sha256, all_access, created, owner, template, expires) \
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)",
+                params![
+                    name,
+                    TokenHash::of(&token).to_hex(),
+                    now(),
+                    owner,
+                    from,
+                    expires
+                ],
             )?;
+            Ok((name.clone(), token))
+        })
+    }
+
+    /// Which provisioner token `token` is, if it is one. Every stored token is
+    /// compared, each in constant time.
+    #[must_use]
+    pub fn provisioner(&self, token: &Secret) -> Option<Provisioner> {
+        let rows: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT name, sha256 FROM provisioner")
+            .and_then(|mut q| {
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()
+            })
+            .unwrap_or_default();
+        let mut found = None;
+        for (name, hash) in rows {
+            if TokenHash::from_hex(&hash).is_ok_and(|h| h.matches(token)) {
+                found = Some(Provisioner { name });
+            }
+        }
+        found
+    }
+
+    /// The provisioner tokens, with the templates each may clone.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn provisioners(&self, who: &Who) -> Result<Vec<ProvisionerView>, Error> {
+        who.admin_only("see provisioner tokens")?;
+        let rows: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT name, created FROM provisioner ORDER BY name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (name, created) in rows {
+            let templates = templates_of(&self.db, &name)?;
+            out.push(ProvisionerView {
+                name,
+                created,
+                templates,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Makes a provisioner token for these templates and returns it. It is not
+    /// stored; this is the only time it exists outside whoever is given it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn create_provisioner(
+        &mut self,
+        who: &Who,
+        name: &str,
+        templates: &[String],
+    ) -> Result<(Secret, Policy), Error> {
+        who.admin_only("make a provisioner token")?;
+        crate::config::check_name(name).map_err(|e| Error::Invalid(format!("{e:#}")))?;
+        let detail = format!("templates {templates:?}");
+        self.change(who, "create provisioner", name, &detail, |tx, _| {
+            if exists(tx, "provisioner", name)? {
+                return Err(Error::Exists(format!("provisioner {name:?}")));
+            }
+            let count: i64 = tx.query_row("SELECT count(*) FROM provisioner", [], |r| r.get(0))?;
+            if count >= MAX_PROVISIONERS {
+                return Err(Error::Invalid(format!(
+                    "there are {MAX_PROVISIONERS} provisioner tokens, which is the most"
+                )));
+            }
+            let token = generate_token()?;
+            tx.execute(
+                "INSERT INTO provisioner (name, sha256, created) VALUES (?1, ?2, ?3)",
+                params![name, TokenHash::of(&token).to_hex(), now()],
+            )?;
+            set_templates(tx, name, templates)?;
             Ok(token)
         })
+    }
+
+    /// Replaces the templates a provisioner token may clone. The clones it has
+    /// made of a template taken away stay, and are no longer its to touch.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn set_provisioner(
+        &mut self,
+        who: &Who,
+        name: &str,
+        templates: &[String],
+    ) -> Result<Policy, Error> {
+        who.admin_only("change a provisioner token")?;
+        let detail = format!("templates {templates:?}");
+        let ((), policy) = self.change(who, "set provisioner", name, &detail, |tx, _| {
+            if !exists(tx, "provisioner", name)? {
+                return Err(Error::NotFound(format!("provisioner {name:?}")));
+            }
+            set_templates(tx, name, templates)
+        })?;
+        Ok(policy)
+    }
+
+    /// Deletes a provisioner token. The clones it made stay until they expire or
+    /// are deleted.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. Only an administrator may.
+    pub fn delete_provisioner(&mut self, who: &Who, name: &str) -> Result<Policy, Error> {
+        who.admin_only("delete a provisioner token")?;
+        let ((), policy) = self.change(who, "delete provisioner", name, "", |tx, _| {
+            match tx.execute("DELETE FROM provisioner WHERE name = ?1", params![name])? {
+                0 => Err(Error::NotFound(format!("provisioner {name:?}"))),
+                _ => Ok(()),
+            }
+        })?;
+        Ok(policy)
+    }
+
+    /// Makes a clone of one of a provisioner's templates. It always expires: after
+    /// `expires_in` seconds, or a day when that is left out.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`]. A template that is not the provisioner's is not there.
+    pub fn provision(
+        &mut self,
+        by: &Provisioner,
+        template: &str,
+        suffix: Option<&str>,
+        expires_in: Option<i64>,
+    ) -> Result<((String, Secret), Policy), Error> {
+        // Read again here, under the same hold of the store as the change: the
+        // token may have lost the template, or been deleted, since it was checked.
+        if !templates_of(&self.db, &by.name)?
+            .iter()
+            .any(|t| t == template)
+        {
+            return Err(Error::NotFound(format!("agent {template:?}")));
+        }
+        let expires_in = expires_in.unwrap_or(PROVISIONED_EXPIRY_SECS);
+        self.clone_agent(&by.who(), template, suffix, Some(expires_in))
+    }
+
+    /// The clones of a provisioner's templates.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be read.
+    pub fn provisioned(&self, by: &Provisioner) -> anyhow::Result<Vec<AgentView>> {
+        let templates = templates_of(&self.db, &by.name).map_err(internal)?;
+        let mut clones = self.agents(&by.who())?;
+        clones.retain(|a| a.template.as_ref().is_some_and(|t| templates.contains(t)));
+        Ok(clones)
+    }
+
+    /// Fails unless `name` is a clone of one of the provisioner's templates. Any
+    /// other agent is not there.
+    fn provisioned_agent(&self, by: &Provisioner, name: &str) -> Result<(), Error> {
+        let templates = templates_of(&self.db, &by.name)?;
+        match template_of(&self.db, name)? {
+            Some(template) if templates.contains(&template) => Ok(()),
+            _ => Err(Error::NotFound(format!("agent {name:?}"))),
+        }
+    }
+
+    /// Deletes a clone of one of a provisioner's templates.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn unprovision(&mut self, by: &Provisioner, name: &str) -> Result<Policy, Error> {
+        self.provisioned_agent(by, name)?;
+        self.delete_agent(&by.who(), name)
+    }
+
+    /// Replaces the token of a clone of one of a provisioner's templates.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn reissue(&mut self, by: &Provisioner, name: &str) -> Result<(Secret, Policy), Error> {
+        self.provisioned_agent(by, name)?;
+        self.rotate_agent_token(&by.who(), name)
     }
 
     /// Changes what an agent is granted. A part left out is kept; `secrets` replaces
@@ -1185,7 +1512,7 @@ impl Store {
     pub fn agents(&self, who: &Who) -> anyhow::Result<Vec<AgentView>> {
         // A clone is shown with what its template has.
         let mut query = self.db.prepare(
-            "SELECT a.name, a.created, t.all_access, a.owner, a.template \
+            "SELECT a.name, a.created, t.all_access, a.owner, a.template, a.expires \
              FROM agent a JOIN agent t ON t.name = COALESCE(a.template, a.name) \
              WHERE ?1 IS NULL OR a.owner = ?1 ORDER BY a.name",
         )?;
@@ -1197,11 +1524,12 @@ impl Store {
                     r.get::<_, i64>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
-        for (name, created, all_access, owner, template) in rows {
+        for (name, created, all_access, owner, template, expires) in rows {
             let secrets = strings(&self.db, GRANTS_SHOWN, template.as_deref().unwrap_or(&name))?;
             out.push(AgentView {
                 name,
@@ -1210,6 +1538,9 @@ impl Store {
                 access: access_from(all_access),
                 secrets,
                 template,
+                expires: expires
+                    .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
+                    .map(|at| at.to_string()),
             });
         }
         Ok(out)
@@ -1896,14 +2227,6 @@ fn may_make_rule(tx: &Transaction<'_>, who: &Who, rule: &RawRule) -> Result<(), 
             "agents must not be empty; leave it out".into(),
         ));
     }
-    // A clone has no rules of its own: it would no longer be as its template is.
-    for agent in rule.agents.as_deref().unwrap_or_default() {
-        if let Some(template) = template_of(tx, agent)? {
-            return Err(Error::Invalid(format!(
-                "agent {agent:?} is a clone of {template:?}; name that"
-            )));
-        }
-    }
     let count = |list: &Option<Vec<String>>| list.as_ref().map_or(0, Vec::len);
     if count(&rule.agents).max(count(&rule.users)) > MAX_RULE_NAMES {
         return Err(Error::Invalid("the rule names too many".into()));
@@ -1949,6 +2272,16 @@ fn may_make_rule(tx: &Transaction<'_>, who: &Who, rule: &RawRule) -> Result<(), 
         }
         for agent in named {
             own_agent(tx, who, agent)?;
+        }
+    }
+    // A clone has no rules of its own: it would no longer be as its template is.
+    // This comes after the check above, so that nobody is told that an agent
+    // they cannot see is a clone, or of what.
+    for agent in rule.agents.as_deref().unwrap_or_default() {
+        if let Some(template) = template_of(tx, agent)? {
+            return Err(Error::Invalid(format!(
+                "agent {agent:?} is a clone of {template:?}; name that"
+            )));
         }
     }
     Ok(())
@@ -2122,6 +2455,81 @@ fn owner_of(db: &Connection, table: &'static str, name: &str) -> Result<Option<O
 
 /// Whose something is: a user's, by id, or with `None` the system's.
 struct Owner(Option<String>);
+
+/// Deletes the clones whose time has passed, and records each in the audit log.
+fn expire_in(tx: &Connection) -> Result<(), Error> {
+    let now_secs = now_secs();
+    let due = {
+        let mut query = tx.prepare(
+            "SELECT name FROM agent WHERE expires IS NOT NULL AND expires <= ?1 ORDER BY name",
+        )?;
+        query
+            .query_map(params![now_secs], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for name in due {
+        tx.execute("DELETE FROM agent WHERE name = ?1", params![name])?;
+        tx.execute(
+            "INSERT INTO audit (time, actor, action, target, detail) \
+             VALUES (?1, 'skeep', 'expire agent', ?2, '')",
+            params![now(), name],
+        )?;
+    }
+    Ok(())
+}
+
+/// A suffix for a clone that was not given one.
+fn random_suffix() -> Result<String, Error> {
+    let mut bytes = [0u8; 6];
+    aws_lc_rs::rand::fill(&mut bytes)
+        .map_err(|_| Error::Internal(anyhow!("the system random source failed")))?;
+    Ok(bytes.iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    }))
+}
+
+/// The templates a provisioner token may clone. None if there is no such token.
+fn templates_of(db: &Connection, provisioner: &str) -> Result<Vec<String>, Error> {
+    strings(
+        db,
+        "SELECT template FROM provisioner_template WHERE provisioner = ?1 ORDER BY template",
+        provisioner,
+    )
+    .map_err(Error::Internal)
+}
+
+/// Replaces the templates of a provisioner token. Each is an agent, and not a clone.
+fn set_templates(tx: &Transaction<'_>, name: &str, templates: &[String]) -> Result<(), Error> {
+    if templates.is_empty() || templates.len() > MAX_TEMPLATES {
+        return Err(Error::Invalid(format!(
+            "a provisioner token is given from 1 to {MAX_TEMPLATES} templates"
+        )));
+    }
+    tx.execute(
+        "DELETE FROM provisioner_template WHERE provisioner = ?1",
+        params![name],
+    )?;
+    for template in templates {
+        if !exists(tx, "agent", template)? {
+            return Err(Error::Invalid(format!("there is no agent {template:?}")));
+        }
+        if let Some(of) = template_of(tx, template)? {
+            return Err(Error::Invalid(format!(
+                "agent {template:?} is a clone of {of:?}; give that"
+            )));
+        }
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO provisioner_template (provisioner, template) VALUES (?1, ?2)",
+            params![name, template],
+        )?;
+        if added == 0 {
+            return Err(Error::Invalid(format!("{template:?} is listed twice")));
+        }
+    }
+    Ok(())
+}
 
 /// The agent `name` is a clone of, if it is one.
 fn template_of(db: &Connection, name: &str) -> Result<Option<String>, Error> {
@@ -2337,6 +2745,18 @@ fn load_rules(db: &Connection) -> anyhow::Result<(Vec<i64>, Vec<RawRule>)> {
     let specs: Vec<(i64, String)> = query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    // Read once, not once for each name in each rule.
+    let mut clones: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut query = db
+            .prepare("SELECT template, name FROM agent WHERE template IS NOT NULL ORDER BY name")?;
+        let pairs =
+            query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for pair in pairs {
+            let (template, name) = pair?;
+            clones.entry(template).or_default().push(name);
+        }
+    }
     let mut rules = Vec::new();
     for (id, spec) in specs {
         let mut rule: RawRule = from_json(&spec)?;
@@ -2381,17 +2801,13 @@ fn load_rules(db: &Connection) -> anyhow::Result<(Vec<i64>, Vec<RawRule>)> {
         }
         // A rule that names an agent names its clones.
         if let Some(named) = rule.agents.as_mut() {
-            let mut clones = Vec::new();
-            for agent in named.iter() {
-                clones.extend(strings(
-                    db,
-                    "SELECT name FROM agent WHERE template = ?1 ORDER BY name",
-                    agent,
-                )?);
-            }
-            for clone in clones {
-                if !named.contains(&clone) {
-                    named.push(clone);
+            let mut seen: HashSet<String> = named.iter().cloned().collect();
+            let templates = named.clone();
+            for template in &templates {
+                for clone in clones.get(template).into_iter().flatten() {
+                    if seen.insert(clone.clone()) {
+                        named.push(clone.clone());
+                    }
                 }
             }
         }
@@ -2508,6 +2924,11 @@ fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
 
 fn now() -> String {
     jiff::Timestamp::now().to_string()
+}
+
+/// The time in seconds, which is how an expiry is kept: it is compared as a number.
+fn now_secs() -> i64 {
+    jiff::Timestamp::now().as_second()
 }
 
 #[cfg(test)]
@@ -3151,21 +3572,24 @@ mod tests {
         let (id, _) = store
             .add_rule(&ann, &rule(RawAction::Allow, &["ann-bot"]))
             .unwrap();
-        let (token, policy) = store.clone_agent(&ann, "ann-bot", "ann-two").unwrap();
+        let ((name, token), policy) = store
+            .clone_agent(&ann, "ann-bot", Some("two"), None)
+            .unwrap();
+        assert_eq!(name, "ann-bot-two");
         let (old, new) = (
             policy.agent("ann-bot").unwrap(),
-            policy.agent("ann-two").unwrap(),
+            policy.agent("ann-bot-two").unwrap(),
         );
-        assert!(new.all_access && reaches(&policy, "ann-two"));
+        assert!(new.all_access && reaches(&policy, "ann-bot-two"));
         assert_eq!(new.token.to_hex(), TokenHash::of(&token).to_hex());
         assert_ne!(new.token.to_hex(), old.token.to_hex());
-        assert_eq!(secrets(&policy, "ann-two"), ["ann-key"]);
+        assert_eq!(secrets(&policy, "ann-bot-two"), ["ann-key"]);
         assert_eq!(
-            shown(&store, &ann, "ann-two"),
+            shown(&store, &ann, "ann-bot-two"),
             shown(&store, &ann, "ann-bot")
         );
         let agents = store.agents(&ann).unwrap();
-        let two = agents.iter().find(|a| a.name == "ann-two").unwrap();
+        let two = agents.iter().find(|a| a.name == "ann-bot-two").unwrap();
         assert_eq!(two.owner.as_deref(), Some("ann"));
         assert_eq!(two.template.as_deref(), Some("ann-bot"));
         // The rule is kept as it was written: it names the template.
@@ -3177,75 +3601,100 @@ mod tests {
         let policy = store
             .update_agent(&ann, "ann-bot", Some(Access::No), Some(&[]))
             .unwrap();
-        assert!(!policy.agent("ann-two").unwrap().all_access);
-        assert_eq!(secrets(&policy, "ann-two"), Vec::<String>::new());
+        assert!(!policy.agent("ann-bot-two").unwrap().all_access);
+        assert_eq!(secrets(&policy, "ann-bot-two"), Vec::<String>::new());
         let policy = store.delete_rule(&ann, id).unwrap();
-        assert!(!reaches(&policy, "ann-two"));
+        assert!(!reaches(&policy, "ann-bot-two"));
         let (id, policy) = store
             .add_rule(&ann, &rule(RawAction::Allow, &["ann-bot"]))
             .unwrap();
-        assert!(reaches(&policy, "ann-two"));
+        assert!(reaches(&policy, "ann-bot-two"));
         // A rule that denies the template denies the clone, whoever made it.
         let (deny, policy) = store
             .add_rule(&sys(), &rule(RawAction::Deny, &["ann-bot"]))
             .unwrap();
-        assert!(!reaches(&policy, "ann-bot") && !reaches(&policy, "ann-two"));
+        assert!(!reaches(&policy, "ann-bot") && !reaches(&policy, "ann-bot-two"));
         let policy = store.delete_rule(&sys(), deny).unwrap();
-        assert!(reaches(&policy, "ann-two"));
+        assert!(reaches(&policy, "ann-bot-two"));
         // So does a grant that stays, and it goes when the template loses it.
         let policy = store
             .update_agent(&sys(), "ann-bot", None, Some(&["sys-key!".into()]))
             .unwrap();
-        assert_eq!(secrets(&policy, "ann-two"), ["sys-key"]);
+        assert_eq!(secrets(&policy, "ann-bot-two"), ["sys-key"]);
         let policy = store
             .update_agent(&sys(), "ann-bot", None, Some(&["ann-key".into()]))
             .unwrap();
-        assert_eq!(secrets(&policy, "ann-two"), ["ann-key"]);
+        assert_eq!(secrets(&policy, "ann-bot-two"), ["ann-key"]);
 
         // A clone has nothing of its own to change, and no rule names one.
         assert!(matches!(
-            store.update_agent(&ann, "ann-two", Some(Access::Yes), None),
+            store.update_agent(&ann, "ann-bot-two", Some(Access::Yes), None),
             Err(Error::Invalid(_))
         ));
         assert!(
             store
-                .update_agent(&ann, "ann-two", None, Some(&["ann-key".into()]))
+                .update_agent(&ann, "ann-bot-two", None, Some(&["ann-key".into()]))
                 .is_err()
         );
         assert!(
             store
-                .add_rule(&ann, &rule(RawAction::Allow, &["ann-two"]))
+                .add_rule(&ann, &rule(RawAction::Allow, &["ann-bot-two"]))
                 .is_err()
         );
         assert!(
             store
-                .put_rule(&ann, id, &rule(RawAction::Allow, &["ann-bot", "ann-two"]))
+                .put_rule(
+                    &ann,
+                    id,
+                    &rule(RawAction::Allow, &["ann-bot", "ann-bot-two"])
+                )
                 .is_err()
         );
         // Neither it nor its template is given to someone else.
-        for bot in ["ann-two", "ann-bot"] {
+        for bot in ["ann-bot-two", "ann-bot"] {
             assert!(
                 store.set_agent_owner(&sys(), bot, Some("bob")).is_err(),
                 "{bot}"
             );
         }
         // Its token is replaced like any other.
-        let (again, policy) = store.rotate_agent_token(&ann, "ann-two").unwrap();
-        assert!(policy.agent("ann-two").unwrap().token.matches(&again));
-        assert!(!policy.agent("ann-two").unwrap().token.matches(&token));
+        let (again, policy) = store.rotate_agent_token(&ann, "ann-bot-two").unwrap();
+        assert!(policy.agent("ann-bot-two").unwrap().token.matches(&again));
+        assert!(!policy.agent("ann-bot-two").unwrap().token.matches(&token));
 
         // Not someone else's agent, not a clone of a clone, not onto a name that
-        // is taken, not of an agent that is not there.
-        for (who, from, name) in [
-            (&bob, "ann-bot", "bob-two"),
-            (&ann, "ann-two", "ann-three"),
-            (&ann, "ann-bot", "ann-two"),
-            (&ann, "ann-bot", "bob-bot"),
-            (&ann, "nobody", "ann-three"),
-            (&ann, "ann-bot", "bad name"),
+        // is taken, not of an agent that is not there, and not for ever and a day.
+        for (who, from, suffix, expires_in) in [
+            (&bob, "ann-bot", Some("two"), None),
+            (&ann, "ann-bot-two", Some("three"), None),
+            (&ann, "ann-bot", Some("two"), None),
+            (&ann, "nobody", Some("three"), None),
+            (&ann, "ann-bot", Some("bad name"), None),
+            (&ann, "ann-bot", Some(""), None),
+            (&ann, "ann-bot", Some("x"), Some(0)),
+            (&ann, "ann-bot", Some("x"), Some(MAX_EXPIRY_SECS + 1)),
         ] {
-            assert!(store.clone_agent(who, from, name).is_err(), "{from} {name}");
+            assert!(
+                store.clone_agent(who, from, suffix, expires_in).is_err(),
+                "{from} {suffix:?} {expires_in:?}"
+            );
         }
+        // Someone who names another person's clone in a rule is told what they
+        // are told of any agent that is not theirs, and not that it is a clone.
+        let theirs = store.add_rule(&bob, &rule(RawAction::Allow, &["ann-bot"]));
+        let clone = store.add_rule(&bob, &rule(RawAction::Allow, &["ann-bot-two"]));
+        assert!(matches!(
+            theirs,
+            Err(Error::Forbidden(_) | Error::NotFound(_))
+        ));
+        assert_eq!(
+            format!("{:?}", theirs.unwrap_err()).replace("ann-bot", "X"),
+            format!("{:?}", clone.unwrap_err()).replace("ann-bot-two", "X")
+        );
+        // With no suffix it is given one.
+        let ((random, _), _) = store.clone_agent(&ann, "ann-bot", None, None).unwrap();
+        assert!(random.starts_with("ann-bot-") && random.len() == "ann-bot-".len() + 12);
+        store.delete_agent(&ann, &random).unwrap();
         assert_eq!(store.agents(&sys()).unwrap().len(), 4);
 
         // A clone goes alone, even with an administrator's rule on its template;
@@ -3253,14 +3702,181 @@ mod tests {
         store
             .add_rule(&sys(), &rule(RawAction::Deny, &["sys-bot"]))
             .unwrap();
-        store.clone_agent(&sys(), "sys-bot", "sys-two").unwrap();
-        store.clone_agent(&ann, "ann-bot", "ann-three").unwrap();
-        let policy = store.delete_agent(&ann, "ann-three").unwrap();
-        assert!(policy.agent("ann-three").is_none() && policy.agent("ann-two").is_some());
+        store
+            .clone_agent(&sys(), "sys-bot", Some("two"), None)
+            .unwrap();
+        store
+            .clone_agent(&ann, "ann-bot", Some("three"), None)
+            .unwrap();
+        let policy = store.delete_agent(&ann, "ann-bot-three").unwrap();
+        assert!(policy.agent("ann-bot-three").is_none() && policy.agent("ann-bot-two").is_some());
         let policy = store.delete_agent(&ann, "ann-bot").unwrap();
-        assert!(policy.agent("ann-bot").is_none() && policy.agent("ann-two").is_none());
-        assert!(policy.agent("sys-two").is_some());
+        assert!(policy.agent("ann-bot").is_none() && policy.agent("ann-bot-two").is_none());
+        assert!(policy.agent("sys-bot-two").is_some());
         assert!(store.agents(&ann).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clone_expires() {
+        let (dir, mut store, ann, _) = peopled("clone-expires");
+        let ((name, _), policy) = store
+            .clone_agent(&ann, "ann-bot", Some("brief"), Some(60))
+            .unwrap();
+        assert!(policy.agent(&name).is_some());
+        assert!(store.agents(&ann).unwrap()[1].expires.is_some());
+        assert!(store.expire().unwrap().is_none(), "it is not time yet");
+
+        // Its time passes. The timer finds it, and says so in the audit log.
+        let past = |store: &Store, name: &str| {
+            store
+                .db
+                .execute(
+                    "UPDATE agent SET expires = ?2 WHERE name = ?1",
+                    params![name, now_secs() - 1],
+                )
+                .unwrap();
+        };
+        past(&store, &name);
+        let policy = store.expire().unwrap().expect("one had expired");
+        assert!(policy.agent(&name).is_none() && policy.agent("ann-bot").is_some());
+        let audit = store.audit(&sys(), 10, None).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|a| a.action == "expire agent" && a.target == name)
+        );
+        assert!(store.expire().unwrap().is_none());
+
+        // Any change finds it too, and so does opening the store.
+        store
+            .clone_agent(&ann, "ann-bot", Some("brief"), Some(60))
+            .unwrap();
+        past(&store, &name);
+        let (_, policy) = store
+            .clone_agent(&ann, "ann-bot", Some("other"), None)
+            .unwrap();
+        assert!(policy.agent(&name).is_none() && policy.agent("ann-bot-other").is_some());
+        store
+            .clone_agent(&ann, "ann-bot", Some("brief"), Some(60))
+            .unwrap();
+        past(&store, &name);
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        let policy = store.policy().unwrap();
+        assert!(policy.agent(&name).is_none() && policy.agent("ann-bot-other").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_provisioner_token_reaches_the_clones_of_its_templates_and_nothing_else() {
+        let (dir, mut store, ann, _) = peopled("provisioner");
+        // Only an administrator makes one, for agents that are there and are not clones.
+        let one = ["sys-bot".to_string()];
+        assert!(matches!(
+            store.create_provisioner(&ann, "controller", &one),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(store.provisioners(&ann).is_err());
+        store
+            .clone_agent(&sys(), "ann-bot", Some("mine"), None)
+            .unwrap();
+        for templates in [
+            vec![],
+            vec!["nobody".to_string()],
+            vec!["ann-bot-mine".to_string()],
+            vec!["sys-bot".to_string(), "sys-bot".to_string()],
+        ] {
+            assert!(
+                store
+                    .create_provisioner(&sys(), "controller", &templates)
+                    .is_err(),
+                "{templates:?}"
+            );
+        }
+        assert!(store.create_provisioner(&sys(), "bad name", &one).is_err());
+        let (token, _) = store
+            .create_provisioner(&sys(), "controller", &one)
+            .unwrap();
+        assert!(
+            store
+                .create_provisioner(&sys(), "controller", &one)
+                .is_err()
+        );
+        assert_eq!(store.provisioners(&sys()).unwrap()[0].templates, one);
+
+        // The token is a provisioner's and not an administrator's, and an
+        // administrator's is not a provisioner's.
+        let by = store.provisioner(&token).expect("the token is known");
+        assert!(store.api_token(&token).is_none());
+        assert!(store.provisioner(&secret("skeep_wrong")).is_none());
+        let admin = std::fs::read(store.admin_token_path()).unwrap();
+        assert!(store.provisioner(&Secret::new(admin)).is_none());
+
+        // It makes clones of its template, which always expire.
+        let ((name, agent_token), policy) =
+            store.provision(&by, "sys-bot", Some("s1"), None).unwrap();
+        assert_eq!(name, "sys-bot-s1");
+        assert!(policy.agent(&name).unwrap().token.matches(&agent_token));
+        let clones = store.provisioned(&by).unwrap();
+        assert_eq!(names(&clones, |a| &a.name), ["sys-bot-s1"]);
+        assert!(clones[0].expires.is_some());
+        assert!(
+            store
+                .provision(&by, "sys-bot", Some("s2"), Some(MAX_EXPIRY_SECS + 1))
+                .is_err()
+        );
+        let audit = store.audit(&sys(), 1, None).unwrap();
+        assert_eq!(audit[0].actor, "provisioner:controller");
+
+        // No other agent is there for it: not a template that is not its own,
+        // not that template's clones, not its own template itself.
+        assert!(matches!(
+            store.provision(&by, "ann-bot", Some("s1"), None),
+            Err(Error::NotFound(_))
+        ));
+        for other in ["ann-bot", "ann-bot-mine", "sys-bot", "nobody"] {
+            assert!(
+                matches!(store.unprovision(&by, other), Err(Error::NotFound(_))),
+                "{other}"
+            );
+            assert!(
+                matches!(store.reissue(&by, other), Err(Error::NotFound(_))),
+                "{other}"
+            );
+        }
+        assert_eq!(store.agents(&sys()).unwrap().len(), 5);
+
+        // It replaces a clone's token and deletes a clone.
+        let (again, policy) = store.reissue(&by, &name).unwrap();
+        assert!(policy.agent(&name).unwrap().token.matches(&again));
+        assert!(!policy.agent(&name).unwrap().token.matches(&agent_token));
+        let policy = store.unprovision(&by, &name).unwrap();
+        assert!(policy.agent(&name).is_none());
+
+        // A template taken from it is out of its reach at once, with its clones.
+        store.provision(&by, "sys-bot", Some("s3"), None).unwrap();
+        let both = ["ann-bot".to_string(), "bob-bot".to_string()];
+        store.set_provisioner(&sys(), "controller", &both).unwrap();
+        assert!(store.provision(&by, "sys-bot", Some("s4"), None).is_err());
+        assert!(store.unprovision(&by, "sys-bot-s3").is_err());
+        assert_eq!(
+            names(&store.provisioned(&by).unwrap(), |a| &a.name),
+            ["ann-bot-mine"]
+        );
+        // A template that is deleted goes from its list.
+        store.delete_agent(&sys(), "bob-bot").unwrap();
+        assert_eq!(
+            store.provisioners(&sys()).unwrap()[0].templates,
+            ["ann-bot"]
+        );
+
+        // A deleted token is no one, and what it held can do nothing more.
+        store.delete_provisioner(&sys(), "controller").unwrap();
+        assert!(store.provisioner(&token).is_none());
+        assert!(store.provision(&by, "ann-bot", Some("s5"), None).is_err());
+        assert!(store.unprovision(&by, "ann-bot-mine").is_err());
+        assert!(store.provisioned(&by).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

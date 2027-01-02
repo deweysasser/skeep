@@ -67,6 +67,8 @@ Decided while building the user model:
 - A user's own secret approves its endpoint only at a public address.  This closes "any user can define a secret for an internal site and so reach it".  To open an internal site, an admin writes an allow rule for the users or groups who may reach it (e.g. "residents may reach ha.example.org"); each of them can then use their own secret there, and nobody else can.
 - A user writes network rules for their own agents only when an admin has allowed that user to.
 - An agent can be cloned.  A clone has its own name and token and follows its template: it keeps a link, not a copy, so its grants, its access and the rules that name its template are the template's at every moment.  This is what lets automation make an agent per session while a person manages one agent per role.
+- A clone can expire, so that one its maker forgot dies on its own.
+- A provisioner token is a second kind of API token, for that automation.  It is limited to the templates an admin gives it: it makes clones of them, lists and deletes those clones and replaces their tokens.  It reads and changes nothing else, so a compromised controller can do no worse than make more agents with exactly a template's access.
 - Groups are as of a person's last sign-in.  A sign-in that says nothing of groups is refused wherever groups decide anything.
 
 There MUST be a fully capable API to manage all pieces.  We will want the ability to dynamically create agents, and also dynamically assign them a set of secrets (e.g. the Anthropic key).  While users *may* create agents, I imagine that almost all will be created by automation.
