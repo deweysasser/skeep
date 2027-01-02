@@ -136,8 +136,8 @@ struct Person {
 
 impl Person {
     fn who(&self) -> Who {
-        // The label is what the provider calls them and can change or be shared;
-        // the id is who they are.
+        // The label is what the provider calls them, which they may have chosen,
+        // and can change or be shared; the id is who they are.
         let actor = if self.label == self.id {
             format!("user:{}", self.id)
         } else {
@@ -467,7 +467,9 @@ impl Manage {
             Err(why) => return refused(StatusCode::FORBIDDEN, &why),
         };
         let admin = oidc.is_admin(&who);
-        let label = who.label().to_string();
+        // What they are called where they are shown and in the audit log, which
+        // also gives the id.
+        let label = who.name.clone().unwrap_or_else(|| who.label().to_string());
         // A token that says nothing of groups is not one that says there are none.
         // Where groups decide anything, it is not enough to sign in with.
         let expected = oidc.settings().admin_group.is_some();
@@ -531,9 +533,10 @@ impl Manage {
         groups_expected: bool,
     ) -> Result<crate::store::UserView, (StatusCode, &'static str)> {
         let manage = self.clone();
-        let (id, label, groups, claimed) = (
+        let (id, label, name, groups, claimed) = (
             who.subject.clone(),
             who.label().to_string(),
+            who.name.clone(),
             who.groups.clone(),
             who.groups_claimed,
         );
@@ -553,7 +556,7 @@ impl Manage {
                 return anyhow::Ok(None);
             }
             let before = store.user(&id)?;
-            let (user, policy) = store.sign_in(&id, &label, admin, &groups)?;
+            let (user, policy) = store.sign_in_as(&id, &label, name.as_deref(), admin, &groups)?;
             // Their groups may have changed what their agents hold. When nothing
             // about them changed, the policy is as it was: replacing it would close
             // every agent's WebSocket that carries a secret, at anyone's sign-in.

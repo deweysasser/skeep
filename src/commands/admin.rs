@@ -849,7 +849,11 @@ impl UserArgs {
                     let rows = rows(u, |u| {
                         vec![
                             text(&u["id"]),
-                            text(&u["label"]),
+                            text(if u["name"].is_null() {
+                                &u["label"]
+                            } else {
+                                &u["name"]
+                            }),
                             yes(&u["admitted"]),
                             yes(&u["rules"]),
                             text(&u["groups"]),

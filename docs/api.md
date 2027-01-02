@@ -43,7 +43,7 @@ curl -H "Authorization: Bearer $T" -X POST $A/agents -d '{"name":"claude","secre
 | `POST rules` | a rule | its `id` |
 | `DELETE rules/{id}` | | |
 | `GET settings`, `PUT settings` | `default_access` | |
-| `GET users` | | administrators only |
+| `GET users` | | administrators only; `name` is what the provider calls them, for showing, and `label` their verified address or subject |
 | `PUT users/{id}` | `admitted`, `rules` | |
 | `DELETE users/{id}/groups` | | forgets their recorded groups |
 | `DELETE users/{id}` | | with their agents, secrets and rules |

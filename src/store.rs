@@ -219,6 +219,9 @@ pub struct UserView {
     pub id: String,
     /// Their email address when the provider vouches for it, else the subject.
     pub label: String,
+    /// What the provider calls them, if it says: shown in place of the label, and
+    /// never what they are known by.
+    pub name: Option<String>,
     /// Whether an administrator has let them in.
     pub admitted: bool,
     /// Whether they may define network rules for their own agents.
@@ -324,6 +327,7 @@ impl Store {
             ("secret", "shared", "INTEGER NOT NULL DEFAULT 0"),
             ("rule", "owner", OWNER),
             ("user_", "admin", "INTEGER NOT NULL DEFAULT 0"),
+            ("user_", "name", "TEXT"),
         ] {
             let has = db
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -1159,6 +1163,23 @@ impl Store {
         admin: bool,
         groups: &[String],
     ) -> anyhow::Result<(UserView, Policy)> {
+        self.sign_in_as(id, label, None, admin, groups)
+    }
+
+    /// [`Store::sign_in`], with what the provider calls the person. The name is
+    /// for showing and is as the last sign-in gave it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::sign_in`].
+    pub fn sign_in_as(
+        &mut self,
+        id: &str,
+        label: &str,
+        name: Option<&str>,
+        admin: bool,
+        groups: &[String],
+    ) -> anyhow::Result<(UserView, Policy)> {
         let tx = self.db.transaction()?;
         if !user_exists(&tx, id).map_err(internal)? {
             let waiting: i64 =
@@ -1194,9 +1215,9 @@ impl Store {
                 r.get(0)
             })?;
         tx.execute(
-            "UPDATE user_ SET label = ?2, seen = ?3, admitted = admitted OR ?4, admin = ?4 \
-             WHERE id = ?1",
-            params![id, label, now(), admin],
+            "UPDATE user_ SET label = ?2, seen = ?3, admitted = admitted OR ?4, admin = ?4, \
+             name = ?5 WHERE id = ?1",
+            params![id, label, now(), admin, name],
         )?;
         if was_admin && !admin {
             demote(&tx, id).map_err(internal)?;
@@ -1281,14 +1302,15 @@ impl Store {
         let mut query = self.db.prepare(
             "SELECT id, label, admitted, rules, created, seen, \
                  (SELECT count(*) FROM agent WHERE owner = user_.id), \
-                 (SELECT count(*) FROM secret WHERE owner = user_.id), admin \
-             FROM user_ ORDER BY label, id",
+                 (SELECT count(*) FROM secret WHERE owner = user_.id), admin, name \
+             FROM user_ ORDER BY coalesce(name, label), id",
         )?;
         let rows = query
             .query_map([], |r| {
                 Ok(UserView {
                     id: r.get(0)?,
                     label: r.get(1)?,
+                    name: r.get(9)?,
                     admitted: r.get(2)?,
                     rules: r.get(3)?,
                     admin: r.get(8)?,
@@ -2931,6 +2953,22 @@ mod tests {
             .unwrap();
         assert!(policy.agent("bob-bot").unwrap().secrets.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_is_as_the_last_sign_in_gave_it_and_is_not_the_label() {
+        let dir = temp("user-name");
+        let mut store = Store::open(&dir).unwrap();
+        let (user, _) = store
+            .sign_in_as("u-1", "u-1", Some("dewey"), false, &[])
+            .unwrap();
+        assert_eq!(user.name.as_deref(), Some("dewey"));
+        assert_eq!((user.id.as_str(), user.label.as_str()), ("u-1", "u-1"));
+        // A store from before names were kept, and a provider that stops saying.
+        let (user, _) = store.sign_in("u-1", "u-1", false, &[]).unwrap();
+        assert_eq!(user.name, None);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
