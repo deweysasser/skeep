@@ -1116,6 +1116,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
             Some(json!({ "name": "mine" })),
             403,
         ),
+        (Method::POST, "agents/bot-s1/detach", None, 403),
         (Method::POST, "agents/other/clones", None, 404),
         (Method::POST, "agents/bot-s1/clones", None, 404),
         (Method::DELETE, "agents/bot", None, 404),
@@ -1174,6 +1175,49 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         let (status, _) = manage(&base, admin, Method::DELETE, &path, None).await;
         assert_eq!(status, 200, "{name}");
     }
+
+    // A clone made independent keeps its token and is changed on its own.
+    let (status, made) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents/bot/clones",
+        Some(json!({ "suffix": "kept", "expires_in": 600 })),
+    )
+    .await;
+    assert_eq!(status, 201, "{made}");
+    let kept = made["token"].as_str().unwrap().to_string();
+    let (status, answer) = manage(&base, admin, Method::POST, "agents/bot-kept/detach", None).await;
+    assert_eq!(status, 200, "{answer}");
+    let response = named("bot-kept", &kept).get(&url).send().await.unwrap();
+    assert_eq!(json(response).await["headers"]["x-api-key"], CANARY);
+    let (_, agents) = manage(&base, admin, Method::GET, "agents", None).await;
+    let now = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "bot-kept");
+    let now = now.unwrap();
+    assert!(
+        now.get("template").is_none_or(serde_json::Value::is_null),
+        "{now}"
+    );
+    assert!(
+        now.get("expires").is_none_or(serde_json::Value::is_null),
+        "{now}"
+    );
+    let (status, _) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot-kept",
+        Some(json!({ "secrets": [] })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = manage(&base, admin, Method::POST, "agents/bot-kept/detach", None).await;
+    assert_eq!(status, 400, "it is no clone any more");
+    manage(&base, admin, Method::DELETE, "agents/bot-kept", None).await;
 
     // A copy starts with what the original has and is its own agent.
     let (status, copy) = manage(

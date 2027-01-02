@@ -73,7 +73,10 @@ asked for, and the same server may be reachable by another name or by its addres
   rule that names the template is a rule for the clone. None of that is copied: change the template and every
   clone changes with it, at its next request. Deleting the template deletes its clones. A clone cannot be changed
   apart from its template, cannot be cloned, and cannot be named in a rule; a template with clones cannot be
-  given to another owner. It is named `template-suffix`, which like any agent's name is at most 64 characters.
+  given to another owner. A clone can be made independent (`agent detach`, or the button on its page): it keeps
+  its name and token, takes what its template has at that moment, and from then on is an agent of its own, as a
+  copy would be. That is not undone, it no longer expires, and a provisioner token that made it no longer
+  reaches it. It is named `template-suffix`, which like any agent's name is at most 64 characters.
   It can be given a time to live: its token stops working the moment that time passes, and it is deleted within
   about fifteen seconds after. A clone is its template's owner's and counts as one of their agents. An agent has
   at most 1024 clones.

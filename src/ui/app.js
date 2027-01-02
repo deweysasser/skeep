@@ -555,6 +555,12 @@ async function agent(name) {
         }
       },
     }, 'Clone'),
+    a.template ? el('button', {
+      onclick: () => confirm(`Make ${a.name} independent of ${a.template}? It keeps its token and starts with ` +
+        `${a.template}'s secrets and network access as they are now. From then on it is changed on its own, ` +
+        `is not deleted with ${a.template}` + (a.expires ? ', and does not expire' : '') + '. This is not undone.') &&
+        act(() => api('POST', `agents/${a.name}/detach`)),
+    }, 'Make independent') : null,
     el('button', {
       onclick: () => confirm(`Replace the token of ${a.name}? The old one stops working.`) &&
         act(async () => showCredentials(await api('POST', `agents/${a.name}/token`))),

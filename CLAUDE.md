@@ -105,7 +105,8 @@ Things that are easy to get wrong here:
   read from its template in `load_policy` and `agents`, and `load_rules` adds it to every rule that names its
   template. Do not copy any of that onto the clone's row, and keep every change to a clone's grants, owner or
   rules refused (`not_a_clone`, `may_make_rule`): a clone that can differ from its template is a second agent
-  to manage.
+  to manage. The one way out is `detach_agent`, which makes it a copy (`set_up_as`, `stand_beside`, the same
+  two steps `copy_agent` takes) and clears `template`, `expires` and `provisioned` together.
 - A provisioner token is not a `Who`. `Manage::answer` sends it to `provisioned` before anything else, and the
   store's four functions for it (`provision`, `provisioned`, `unprovision`, `reissue`) each read its templates
   again and check the agent against them before acting. It reaches only clones marked `provisioned`, which
