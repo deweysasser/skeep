@@ -1646,16 +1646,13 @@ impl Store {
             )?;
             if let Some(before) = &before {
                 // The rules its old owner made for it were theirs to make, not the
-                // new owner's; and the old owner knows its token, which would now
-                // use the new owner's secrets. It gets a token nobody has, and
-                // the new owner asks for one.
+                // new owner's.
                 strip_from_rules(tx, name, Some(before))?;
-                let nobody = generate_token()?;
-                tx.execute(
-                    "UPDATE agent SET token_sha256 = ?2 WHERE name = ?1",
-                    params![name, TokenHash::of(&nobody).to_hex()],
-                )?;
             }
+            // Its token is kept: the agent is running somewhere, and giving it
+            // to someone else, which only an administrator does, is meant to
+            // leave it running. Whoever has the token goes on using it, now
+            // with what the new owner grants. `rotate_agent_token` ends that.
             if let Some(owner) = owner
                 && !may_rule(tx, owner)?
             {
@@ -4438,6 +4435,16 @@ mod tests {
         ));
         assert!(shown(&store, &clone).template.is_some(), "nothing changed");
         assert!(store.detach_agent(&sys(), &clone).is_ok());
+
+        // It goes on working with the token it has when it is given to someone.
+        let one = ["sys-bot".to_string()];
+        store.set_provisioner(&sys(), "controller", &one).unwrap();
+        let by = store.provisioner(&controller).unwrap();
+        let ((name, token), _) = store.provision(&by, "sys-bot", Some("s1"), None).unwrap();
+        let policy = store.detach_agent(&sys(), &name).unwrap();
+        assert!(policy.agent(&name).unwrap().token.matches(&token));
+        let policy = store.set_agent_owner(&sys(), &name, Some("bob")).unwrap();
+        assert!(policy.agent(&name).unwrap().token.matches(&token));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4787,7 +4794,7 @@ mod tests {
             .update_agent(&sys(), "ann-bot", Some(Access::Default), None)
             .unwrap();
 
-        // An agent given away leaves its old owner's rules, and its old token.
+        // An agent given away leaves its old owner's rules, and keeps its token.
         store.update_user(&sys(), "ann", None, Some(true)).unwrap();
         store
             .add_rule(&ann, &rule(allow, Some(&["ann-bot"]), None))
@@ -4801,7 +4808,7 @@ mod tests {
             .unwrap();
         let moved = policy.agent("ann-bot").unwrap();
         assert!(!reaches(&policy, "ann-bot") && !moved.all_access);
-        assert_ne!(moved.token.to_hex(), token);
+        assert_eq!(moved.token.to_hex(), token);
         assert!(store.rules(&sys()).unwrap().is_empty());
 
         // A grant the owner made is still the owner's after an administrator saves the list.

@@ -39,6 +39,9 @@ is trusted with everything: hiding a secret from an administrator is not a goal.
   template's whole access, up to what the template's owner may own: it can use up that person's agents. Nothing
   limits how fast it asks, and each clone it makes or deletes is a line in the audit log. It cannot be replaced,
   only deleted and made again.
+- An agent keeps its token when an administrator gives it to another owner, and when a clone is made
+  independent. Whoever held the token before still does, and it now uses what the new owner grants. Replace the
+  token (`agent token`) when that is not wanted.
 - Neither listener speaks TLS. An agent's token crosses the proxy listener in clear.
 - One agent can crowd the others: it can keep name lookups busy and fill the list of recent activity with its own.
 - A plain `http://` exchange that is under way is not cut short when the policy changes.
