@@ -12,7 +12,7 @@ PROGRAM := $(TARGET_DIR)/$(BASENAME)$(EXE)
 CARGO_TARGET := $(if $(TARGET),--target $(TARGET))
 
 # Package names use Go's OS and architecture names, as golang-program's do.
-TRIPLE := $(or $(TARGET),$(shell rustc -vV | sed -n 's/^host: //p'))
+TRIPLE := $(or $(TARGET),$(shell rustc -vV 2>/dev/null | sed -n 's/^host: //p'))
 PKG_ARCH := $(patsubst x86_64,amd64,$(patsubst aarch64,arm64,$(firstword $(subst -, ,$(TRIPLE)))))
 PKG_OS := $(if $(findstring windows,$(TRIPLE)),windows,$(if $(findstring darwin,$(TRIPLE)),darwin,$(if $(findstring linux,$(TRIPLE)),linux,unknown)))
 
@@ -22,7 +22,9 @@ IMAGE ?= $(BASENAME)
 DOCKER ?= docker
 # The cargo profile `make image` builds with. `quick` is for trying an image, not for a release.
 IMAGE_PROFILE ?= release
-RUST_VERSION ?= $(shell rustc --version | awk '{print $$2}')
+# The host's toolchain, for the image to be built with the same one. Empty where there is no
+# rustc: the image is then built with the Dockerfile's own default.
+RUST_VERSION ?= $(shell rustc --version 2>/dev/null | awk '{print $$2}')
 LAST_RELEASE ?=
 
 # build.rs embeds this; computed here so every build agrees with `make image`.
@@ -58,7 +60,7 @@ package: compile
 	zip -j "$$PACKAGE" "$$PROGRAM"
 
 image:
-	$(DOCKER) build --build-arg RUST_VERSION="$$RUST_VERSION" --build-arg PROGRAM="$$BASENAME" --build-arg VERSION="$$VERSION" --build-arg PROFILE="$$IMAGE_PROFILE" -t "$$IMAGE" .
+	$(DOCKER) build $${RUST_VERSION:+--build-arg RUST_VERSION="$$RUST_VERSION"} --build-arg PROGRAM="$$BASENAME" --build-arg VERSION="$$VERSION" --build-arg PROFILE="$$IMAGE_PROFILE" -t "$$IMAGE" .
 
 changelog: CHANGELOG.md
 
