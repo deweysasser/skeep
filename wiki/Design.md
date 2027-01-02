@@ -68,7 +68,8 @@ Decided while building the user model:
 - A user writes network rules for their own agents only when an admin has allowed that user to.
 - An agent can be cloned.  A clone has its own name and token and follows its template: it keeps a link, not a copy, so its grants, its access and the rules that name its template are the template's at every moment.  This is what lets automation make an agent per session while a person manages one agent per role.
 - An agent can also be copied: the copy starts as the original is and is separate from then on.  Copy to start a new agent from an old one; clone to have many that stay the same.
-- A clone can expire, so that one its maker forgot dies on its own.
+- A clone can expire, so that one its maker forgot dies on its own.  The policy holds it to that at every request; deleting it afterwards is tidying up.
+- Making and deleting agents is routine, so it must not disturb the others: a connection that carries a secret is cut when what its own agent holds changes, not on every change to the policy.
 - A provisioner token is a second kind of API token, for that automation.  It is limited to the templates an admin gives it: it makes clones of them, lists and deletes those clones and replaces their tokens.  It reads and changes nothing else, so a compromised controller can do no worse than make more agents with exactly a template's access.
 - Groups are as of a person's last sign-in.  A sign-in that says nothing of groups is refused wherever groups decide anything.
 

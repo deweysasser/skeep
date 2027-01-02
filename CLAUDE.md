@@ -8,7 +8,8 @@ Step 1 of the build order in `wiki/Spec.md` §14 is built: the data plane, confi
 of steps 2 and 3 is built: with `[store]` in the configuration, agents, secrets and rules live in SQLite and are
 managed through an HTTP API, CLI commands and a web UI. People sign in to the UI with OIDC (`[oidc]`) and are users:
 each owns what they make, an administrator sees everything, and what predates users or is made with the API token
-belongs to the system. Programs use the one API token, which is an administrator. `README.md` lists what works and what does not.
+belongs to the system. Programs use the one API token, which is an administrator, or a provisioner token, which
+only makes and removes clones of the agents it is given. `README.md` lists what works and what does not.
 
 Rust, started from the `deweysasser/rust-program` template (git remote `template`). Keep the template's behaviour (CLI
 and logging flags, metrics, Makefile targets, CI, image, release process); adding to it is fine, changing or removing
@@ -110,8 +111,15 @@ Things that are easy to get wrong here:
   again and check the agent against them before acting. It reaches only clones marked `provisioned`, which
   always expire: a new token for a clone made by hand would be a credential that outlives it. Do not give it a `Who`, and do not add a route for it
   to `api`: a `Who` with no user and no admin flag sees everything (`scope`).
-- Only a clone expires. `expire_in` deletes those whose time has passed at the start of every change, when the
-  store opens, and from the timer in `Manage::expire`; the policy is never built with one still in it after that.
+- Only a clone expires, and the policy is what holds it to that: `Agent::expires` is checked in
+  `Policy::authenticate` and `Policy::agent`, so an expired clone is no agent whether or not its row is gone.
+  Deleting the row is tidying up: `expire_in` at the start of every change, when the store opens, and from the
+  timer in `Manage::expire`. Do not make expiry depend on the deletion.
+- A relay that was sent a secret ends when what its agent holds changes (`Agent::holding`), not on any policy
+  change: agents are made and deleted all the time, and that must not cut everyone else's WebSockets. Anything
+  new that decides what a secret-bearing connection may go on doing belongs in that digest.
+- A `Provisioner` carries the hash of the token presented, and every use matches name and hash again (`theirs`).
+  Do not look its templates up by name alone.
 - A rule is changed in place (`put_rule`) only by someone who may delete the old rule and may make the new one:
   both checks, `rule_to_change` and `may_make_rule`. It stays its owner's only when the owner is who changes it;
   otherwise it is the system's, and a system rule never becomes a person's. The guard against a change that

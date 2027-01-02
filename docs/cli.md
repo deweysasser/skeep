@@ -64,6 +64,7 @@ skeep agent rm NAME
 
 A `GRANT` is `NAME` (every method), `NAME:read`, `NAME:write`, `NAME:GET,POST` or a mix. A `!` at the end
 (`NAME!`, `NAME:read!`) makes a grant that stays whatever the agent's owner holds; only an administrator may.
+`--secret` on `set` replaces the whole set of grants.
 
 A copy starts with the owner, access and grants of the agent it is made from, and joins every rule that names
 that agent. After that the two are changed separately. A user copies an agent of their own unless an
@@ -86,7 +87,6 @@ skeep provisioner rm NAME
 A provisioner token is an API token for a program that makes clones. It may clone the templates it is given, list
 and delete those clones and replace their tokens, and nothing else; [the API page](api.md#provisioner-tokens) has
 its routes. Only an administrator manages them, here or on the Settings page of the UI.
-`--secret` on `set` replaces the whole set of grants.
 
 ### Settings
 

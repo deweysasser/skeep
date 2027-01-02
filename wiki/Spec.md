@@ -411,7 +411,7 @@ Where speed and safety conflict, safety wins, and the conflict is written down.
 1. Proxy with agent tokens, static configuration file, passthrough and intercept, header injection from local
    secrets. No UI. This proves the data plane. **Built**; the README lists what it leaves out.
 2. Store, the complete API, API tokens, OIDC login, the admin/user/agent grant model, dynamic agent creation, audit
-   log. skeep is usable from scripts at the end of this step. **Built, except** API tokens beyond the first, which
+   log. skeep is usable from scripts at the end of this step. **Built, except** administrator API tokens beyond the first (provisioner tokens, which only clone the agents they are given, are built), which
    is written to a file in the store directory (open decision 6), and the rate limit on failed authentication
    (§11). The documents in `docs/` describe what is built; where they and this file disagree, they are right.
 3. Web UI, built only on the API from step 2. **Built.**
@@ -449,7 +449,8 @@ Numbers 1 to 3 are decided; see above.
 6. **The first API token.** An API token is made by a logged-in user, so a fresh install needs a browser before any
     script can run. For a fully scripted install, the configuration file could name a bootstrap admin token. Recommend
     supporting it, off by default.
-7. **API token scope.** A token with all of its user's rights can read nothing secret (values are never returned) but
+7. **API token scope.** Decided in part: a provisioner token (Design, "Core model") is the orchestrator's token,
+    and is worth no more than the clones it makes. What follows is still open for a user's own tokens. A token with all of its user's rights can read nothing secret (values are never returned) but
     can grant every secret the user holds to an agent it then controls. Recommend that a token can be limited to a
     named list of secrets and to agent management only, so an orchestrator's token is worth no more than the agents it
     creates.
