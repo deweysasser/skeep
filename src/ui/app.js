@@ -401,7 +401,8 @@ async function agents() {
   const rows = all.map((a) => {
     const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
     return el('tr', {},
-      el('td', { class: 'mono' }, link('/agents/' + encodeURIComponent(a.name), {}, () => open(a.name), a.name)),
+      el('td', { class: 'mono' }, link('/agents/' + encodeURIComponent(a.name), {}, () => open(a.name), a.name),
+        a.template ? el('span', { class: 'muted' }, ` clone of ${a.template}`) : null),
       me.admin ? el('td', {}, ownerName(a.owner)) : null,
       el('td', {}, reach(a.access, settings.default_access)),
       el('td', {}, a.secrets.length),
@@ -520,19 +521,31 @@ async function agent(name) {
   const put = (change) => act(() => api('PUT', 'agents/' + a.name, change));
   const back = link('/agents', {}, () => { selected = null; redraw(); }, '← All agents');
 
+  const clones = all.filter((x) => x.template === a.name);
   const head = el('div', { class: 'bar' },
     el('h2', { class: 'mono' }, a.name),
-    me.admin
+    // A clone is its template's owner's, and an agent with clones stays whose it is.
+    me.admin && !a.template && !clones.length
       ? el('label', { class: 'check' }, 'Owner',
         ownerSelect(a.owner, (owner) => act(() => api('PUT', `agents/${a.name}/owner`, { owner }))))
       : null,
+    a.template ? null : el('button', {
+      onclick: () => {
+        const name = prompt(`A clone of ${a.name} has its own name and token, and ` +
+          `${a.name}'s secrets and network access, whatever they come to be. Its name:`);
+        if (name) {
+          act(async () => showCredentials(await api('POST', `agents/${a.name}/clone`, { name })));
+        }
+      },
+    }, 'Clone'),
     el('button', {
       onclick: () => confirm(`Replace the token of ${a.name}? The old one stops working.`) &&
         act(async () => showCredentials(await api('POST', `agents/${a.name}/token`))),
     }, 'New token'),
     el('button', {
       class: 'danger',
-      onclick: () => confirm(`Delete agent ${a.name}?`) &&
+      onclick: () => confirm(`Delete agent ${a.name}` +
+        (clones.length ? ` and its ${clones.length} clone${clones.length > 1 ? 's' : ''}?` : '?')) &&
         act(async () => {
           await api('DELETE', 'agents/' + a.name);
           selected = null;
@@ -540,6 +553,15 @@ async function agent(name) {
           history.replaceState(null, '', address());
         }),
     }, 'Delete agent'));
+
+  // A clone has nothing of its own to change: what it may use and reach is its
+  // template's, and is changed there.
+  if (a.template) {
+    return [back, head, el('p', {}, 'A clone of ',
+      link('/agents/' + encodeURIComponent(a.template), { class: 'mono' }, () => open(a.template), a.template),
+      '. Its secrets and network access are that agent\'s, and change when that agent\'s do. ' +
+      'Only its token and its name are its own.')];
+  }
 
   // Secrets: only the granted ones are listed; another is found by typing its name.
   // The agent's owner may grant what they hold. An administrator may grant anything.
@@ -1027,12 +1049,12 @@ async function rules() {
   const old = editing && editing.mine ? editing : null;
   const was = old || (drafted && drafted.rule) || {};
   const choice = (value) => el('option', { selected: was.action === value }, value);
-  // The agents to pick from: the ones the caller sees, and any the rule or the
-  // draft names, so that a name the list does not have is shown and not dropped
+  // The agents to pick from: the ones the caller sees, but no clone, whose rules
+  // are its template's, and any the rule or the draft names, so that a name the list does not have is shown and not dropped
   // unseen. A rule someone may change names no agent hidden from them: a user's
   // rule is about their own agents (the store keeps it so when an agent is given
   // away), and an administrator sees every agent.
-  const picks = [...new Set([...known.map((a) => a.name), ...(was.agents || [])])]
+  const picks = [...new Set([...known.filter((a) => !a.template).map((a) => a.name), ...(was.agents || [])])]
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
   const form = el('form', {

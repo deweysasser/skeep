@@ -33,6 +33,20 @@ skeep agent set claude --all-access no               # or say it for one agent
 
 It still reaches the hosts its secrets are bound to and whatever an allow rule names.
 
+## An agent for each session, all set up alike
+
+Set up one agent as the template, then make a clone for each session and delete it afterwards.
+
+```bash
+skeep agent add developer --secret anthropic-key     # the template: grant and rule it as usual
+skeep agent clone developer session-4f2a             # prints the clone's token, once
+skeep agent rm session-4f2a                          # when the session ends
+```
+
+A clone has nothing of its own but its name and token. Change what `developer` is granted or where it may
+connect, and every clone has changed by its next request. From a program it is `POST agents/developer/clone`
+and `DELETE agents/session-4f2a`.
+
 ## Let some people use their own keys for an internal service
 
 Two people each have an agent and their own key for a service inside the network. A third person also has an

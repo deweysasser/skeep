@@ -55,6 +55,7 @@ or through the API.
 skeep agent list
 skeep agent add NAME [--all-access] [--secret GRANT]...      # prints the token, once
 skeep agent set NAME [--all-access yes|no|default] [--secret GRANT]... [--no-secrets]
+skeep agent clone TEMPLATE NAME                              # a clone of TEMPLATE; prints its token, once
 skeep agent token NAME                                       # replaces the token
 skeep agent owner NAME ID|system
 skeep agent rm NAME
@@ -62,6 +63,9 @@ skeep agent rm NAME
 
 A `GRANT` is `NAME` (every method), `NAME:read`, `NAME:write`, `NAME:GET,POST` or a mix. A `!` at the end
 (`NAME!`, `NAME:read!`) makes a grant that stays whatever the agent's owner holds; only an administrator may.
+
+A clone has a name and a token of its own. Everything else is its template's: `agent set` and `agent owner` refuse
+a clone, and no rule names one. `agent list` shows it with its template's access and grants.
 `--secret` on `set` replaces the whole set of grants.
 
 ### Settings

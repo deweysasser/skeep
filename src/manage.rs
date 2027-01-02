@@ -202,6 +202,13 @@ struct CreateAgent {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CloneAgent {
+    /// The name of the new agent.
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateAgent {
     access: Option<Access>,
     secrets: Option<Vec<String>>,
@@ -808,6 +815,12 @@ impl Manage {
                 // What it did under one owner is not shown to the next.
                 self.shared.replace(policy, |agent| agent == *name);
                 Ok(ok(&json!({ "name": name })))
+            }),
+            ("POST", ["agents", name, "clone"]) => parse::<CloneAgent>(body).and_then(|input| {
+                let (token, policy) = store.clone_agent(who, name, &input.name)?;
+                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
+                *reply.status_mut() = StatusCode::CREATED;
+                Ok(reply)
             }),
             ("POST", ["agents", name, "token"]) => store
                 .rotate_agent_token(who, name)
