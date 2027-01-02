@@ -469,6 +469,20 @@ function scope(r) {
   return who.length ? who.join(', ') : 'every agent';
 }
 
+// What a host sorts by: its labels from the right, so that every name of one
+// domain comes together ("com.microsoft.update" beside "com.microsoft.login").
+// An address sorts as it is written.
+function byDomain(host, rest) {
+  const name = String(host || '');
+  const key = /^[\d.]+(\/\d+)?$/.test(name) || name.includes(':') ? name : name.split('.').reverse().join('.');
+  return key + (rest ? ' ' + rest : '');
+}
+
+// A cell that shows a host, sorted by its domain.
+function hostCell(host, text, rest) {
+  return el('td', { class: 'mono', 'data-sort': byDomain(host, rest) }, text);
+}
+
 function target(r) {
   return (r.host || r.cidr) + (r.ports ? ' : ' + r.ports.join(', ') : '');
 }
@@ -586,7 +600,7 @@ async function agent(name) {
     }
     return el('tr', {},
       el('td', { class: r.action }, r.action),
-      el('td', { class: 'mono' }, target(r)),
+      hostCell(r.host || r.cidr, target(r), (r.ports || []).join(',')),
       el('td', { class: 'muted' }, shared.length ? 'also ' + shared.join(', ') : ''),
       el('td', { class: 'muted' }, r.description || ''),
       el('td', { class: 'actions' }, action));
@@ -608,16 +622,16 @@ async function agent(name) {
 
   const implied = granted.flatMap((s) => s.bindings.map((b) => el('tr', {},
     el('td', { class: 'intercept' }, 'allow'),
-    el('td', { class: 'mono' }, `${b.host} : ${b.port}`),
+    hostCell(b.host, `${b.host} : ${b.port}`, b.port),
     el('td', { class: 'muted' }, 'secret ' + s.name +
       (s.owner != null ? ' (a user\'s: public addresses, or where a rule allows)' : '')))));
   const inherited = everyone.map((r) => el('tr', {},
     el('td', { class: r.action }, r.action),
-    el('td', { class: 'mono' }, target(r)),
+    hostCell(r.host || r.cidr, target(r), (r.ports || []).join(',')),
     el('td', { class: 'muted' }, 'every agent')))
     .concat(forOwner.map((r) => el('tr', {},
       el('td', { class: r.action }, r.action),
-      el('td', { class: 'mono' }, target(r)),
+      hostCell(r.host || r.cidr, target(r), (r.ports || []).join(',')),
       el('td', { class: 'muted' }, (r.users || []).includes(a.owner)
         ? 'every agent of ' + ownerName(a.owner)
         : 'every agent of group ' + (r.groups || []).filter(inGroup).join(', ')))));
@@ -985,7 +999,7 @@ async function rules() {
   const rows = all.map((r) => el('tr', { class: r.id === asked ? 'marked' : '' },
     el('td', {}, r.id),
     el('td', { class: r.action }, r.action),
-    el('td', { class: 'mono' }, r.host || r.cidr),
+    hostCell(r.host || r.cidr, r.host || r.cidr),
     el('td', {}, r.ports ? r.ports.join(', ') : 'any'),
     el('td', {}, scope(r)),
     el('td', {}, r.description || ''),
@@ -1166,7 +1180,7 @@ async function activity() {
     table(['Time', 'Agent', 'Destination', 'Decision', 'Detail', ''], all.map((e) => el('tr', {},
       el('td', { 'data-sort': e.time }, time(e.time)),
       el('td', { class: 'mono' }, e.agent),
-      el('td', { class: 'mono' }, `${e.host}:${e.port}`),
+      hostCell(e.host, `${e.host}:${e.port}`, e.port),
       el('td', { class: e.decision }, e.decision),
       el('td', { class: 'mono' }, ruleLinks(e.detail)),
       el('td', { class: 'actions' },
