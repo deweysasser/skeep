@@ -129,19 +129,27 @@ struct Session {
 struct Person {
     /// The id of their user record.
     id: String,
+    /// Their verified address, else the id.
     label: String,
+    /// What the provider calls them, which they may have chosen.
+    name: Option<String>,
     /// Whether the configuration names them an administrator.
     admin: bool,
 }
 
 impl Person {
     fn who(&self) -> Who {
-        // The label is what the provider calls them, which they may have chosen,
-        // and can change or be shared; the id is who they are.
+        // The id is who they are, and the label what the provider vouches for.
+        // The name is theirs to choose: it is set apart, so that it cannot be
+        // read as either.
+        let called = self
+            .name
+            .as_ref()
+            .map_or_else(String::new, |name| format!(" called {name:?}"));
         let actor = if self.label == self.id {
-            format!("user:{}", self.id)
+            format!("user:{}{called}", self.id)
         } else {
-            format!("user:{} ({})", self.label, self.id)
+            format!("user:{} ({}){called}", self.label, self.id)
         };
         Who::user(actor, self.id.as_str(), self.admin)
     }
@@ -469,7 +477,7 @@ impl Manage {
         let admin = oidc.is_admin(&who);
         // What they are called where they are shown and in the audit log, which
         // also gives the id.
-        let label = who.name.clone().unwrap_or_else(|| who.label().to_string());
+        let label = who.label().to_string();
         // A token that says nothing of groups is not one that says there are none.
         // Where groups decide anything, it is not enough to sign in with.
         let expected = oidc.settings().admin_group.is_some();
@@ -499,6 +507,7 @@ impl Manage {
         let person = Person {
             id: who.subject.clone(),
             label,
+            name: who.name.clone(),
             admin,
         };
         let actor = person.who().actor;
@@ -685,7 +694,7 @@ impl Manage {
                     "actor": caller.who.actor,
                     "via": "oidc",
                     "csrf": csrf,
-                    "user": { "id": person.id, "label": person.label },
+                    "user": { "id": person.id, "label": person.label, "name": person.name },
                     "admin": person.admin,
                     "rules": rules,
                 }));

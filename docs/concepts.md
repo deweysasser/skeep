@@ -63,7 +63,8 @@ asked for, and the same server may be reachable by another name or by its addres
 
 - A user is the subject the provider gives them, which never changes. They are shown by the username or name the
   provider sends (`preferred_username`, else `name`), always beside their verified address or subject: a name is
-  theirs to choose, so it decides nothing and no administrator is named by it.
+  theirs to choose, so it decides nothing and no administrator is named by it. A name of anything but letters, digits, spaces
+  and `. _ - '` is not kept.
 - An agent, a secret or a rule belongs to the user who made it. A user sees and changes only their own.
 - **Administrators** are users too: what they make is theirs. They also see and may change everything, and may
   give an agent or a secret to another owner, including the system.

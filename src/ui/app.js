@@ -105,7 +105,7 @@ async function start() {
   $('app').hidden = false;
   $('signout').hidden = false;
   $('signout').textContent = session ? 'Sign out' : 'Forget token';
-  $('who').textContent = (me.user ? me.user.label : 'API token') + (me.admin ? ' · administrator' : '');
+  $('who').textContent = (me.user ? me.user.name || me.user.label : 'API token') + (me.admin ? ' · administrator' : '');
   $('status').replaceChildren(
     'proxy ', el('code', {}, status.proxy), ' · ',
     el('a', { href: status.ca, download: 'skeep-ca.pem' }, 'CA certificate'),

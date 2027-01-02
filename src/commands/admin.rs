@@ -849,11 +849,8 @@ impl UserArgs {
                     let rows = rows(u, |u| {
                         vec![
                             text(&u["id"]),
-                            text(if u["name"].is_null() {
-                                &u["label"]
-                            } else {
-                                &u["name"]
-                            }),
+                            text(&u["label"]),
+                            text(&u["name"]),
                             yes(&u["admitted"]),
                             yes(&u["rules"]),
                             text(&u["groups"]),
@@ -862,7 +859,8 @@ impl UserArgs {
                         ]
                     });
                     let head = [
-                        "ID", "NAME", "ADMITTED", "NETWORK", "GROUPS", "AGENTS", "SECRETS",
+                        "ID", "ADDRESS", "NAME", "ADMITTED", "NETWORK", "GROUPS", "AGENTS",
+                        "SECRETS",
                     ];
                     table(out, &head, &rows)
                 });

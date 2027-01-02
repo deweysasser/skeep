@@ -79,7 +79,7 @@ skeep rule default [allow|deny]      # what an agent may reach when it does not 
 ### Users
 
 ```bash
-skeep user list                      # ids, names, standing, groups
+skeep user list                      # ids, verified addresses, names, standing, groups
 skeep user admit ID
 skeep user shut-out ID
 skeep user network ID yes|no         # may they define network access for their own agents

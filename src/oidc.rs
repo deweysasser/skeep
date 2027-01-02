@@ -55,19 +55,16 @@ pub struct Settings {
 }
 
 /// What the provider calls the person, for showing: a username, else a full
-/// name. One that could not be shown as it is written is passed over: nothing
-/// that hides, reorders or is not seen, which is how one name is made to look
-/// like another.
+/// name. Only one made of letters, digits, spaces and `. _ - '` is kept. That
+/// leaves out what is not seen or turns text around, and what would let a name
+/// read as an address or as the identifier it is shown beside.
 fn shown_name(claims: &Value) -> Option<String> {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
+    let plain = |c: char| c.is_alphanumeric() || " ._-'".contains(c);
     ["preferred_username", "name"]
         .iter()
         .filter_map(|claim| claims[*claim].as_str())
         .map(str::trim)
-        .find(|n| !n.is_empty() && n.len() <= 255 && !n.chars().any(hidden))
+        .find(|n| !n.is_empty() && n.len() <= 64 && n.chars().all(plain))
         .map(str::to_string)
 }
 
@@ -834,10 +831,25 @@ mod tests {
         );
         assert_eq!(named(json!(""), json!(7)).name, None);
         // Nor one with characters that are not seen, or that turn the text around.
-        for sly in ["ann\u{202e}bob", "a\u{200b}nn", "\u{2066}ann\u{2069}"] {
+        // Nor one that reads as an address or as the identifier it stands beside.
+        for sly in [
+            "ann\u{202e}bob",
+            "a\u{200b}nn",
+            "\u{2066}ann\u{2069}",
+            "a\u{ad}nn",
+            "ann\u{fe0f}",
+            "a\u{2028}nn",
+            "root@example.com",
+            "ann (u-2)",
+            "ann\" called \"bob",
+        ] {
             assert_eq!(named(json!(sly), Value::Null).name, None, "{sly:?}");
         }
-        assert_eq!(named(json!("x".repeat(256)), Value::Null).name, None);
+        assert_eq!(named(json!("x".repeat(65)), Value::Null).name, None);
+        assert_eq!(
+            named(json!("Zoë O'Neil-2"), Value::Null).name.as_deref(),
+            Some("Zoë O'Neil-2")
+        );
     }
 
     #[test]
