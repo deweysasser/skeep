@@ -115,15 +115,51 @@ pub enum AgentCommand {
     /// template's, now and whenever the template changes.
     Clone {
         /// The agent to clone: the template.
-        from: String,
-        /// The name of the clone.
-        name: String,
+        template: String,
+        /// The clone is named TEMPLATE-SUFFIX. Left out, it is given a random one.
+        suffix: Option<String>,
+        /// Delete the clone after this many seconds.
+        #[arg(long, value_name = "SECONDS")]
+        expires_in: Option<i64>,
     },
     /// Replace an agent's token. The old one stops working.
     Token { name: String },
     /// Give an agent to a user, by their id from `user list`, or to `system`.
     Owner { name: String, owner: String },
     /// Delete an agent.
+    Rm { name: String },
+}
+
+/// Manage provisioner tokens: API tokens for a program that makes an agent for
+/// each session. One may make clones of the templates it is given, list and
+/// delete those clones and replace their tokens, and nothing else.
+#[derive(Debug, Clone, Args)]
+pub struct ProvisionerArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[command(subcommand)]
+    pub command: ProvisionerCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ProvisionerCommand {
+    /// List provisioner tokens and the templates each may clone.
+    List,
+    /// Make a provisioner token and print it, which is done once.
+    Add {
+        name: String,
+        /// An agent it may make clones of; repeat for more.
+        #[arg(long = "template", value_name = "AGENT", required = true)]
+        templates: Vec<String>,
+    },
+    /// Replace the templates a provisioner token may clone.
+    Set {
+        name: String,
+        /// An agent it may make clones of; repeat for more.
+        #[arg(long = "template", value_name = "AGENT", required = true)]
+        templates: Vec<String>,
+    },
+    /// Delete a provisioner token. The clones it made stay until they expire.
     Rm { name: String },
 }
 
@@ -760,6 +796,57 @@ impl ProxyAddressArgs {
     }
 }
 
+impl ProvisionerArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let api = &self.api;
+        match &self.command {
+            ProvisionerCommand::List => {
+                let answer = api.call(Method::GET, "provisioners", None).await?;
+                show(ctx, api, &answer, |out, p| {
+                    let rows = rows(p, |p| vec![text(&p["name"]), text(&p["templates"])]);
+                    table(out, &["PROVISIONER", "TEMPLATES"], &rows)
+                })
+            }
+            ProvisionerCommand::Add { name, templates } => {
+                let body = json!({ "name": name, "templates": templates });
+                let answer = api.call(Method::POST, "provisioners", Some(body)).await?;
+                // This is where a provisioner token is meant to be shown.
+                show(ctx, api, &answer, |out, p| {
+                    writeln!(out, "provisioner: {}", text(&p["name"]))?;
+                    writeln!(out, "templates:   {}", text(&p["templates"]))?;
+                    writeln!(out, "token:       {}", text(&p["token"]))?;
+                    writeln!(out, "\nIt is shown this once and not stored.")
+                })
+            }
+            ProvisionerCommand::Set { name, templates } => {
+                let path = ApiArgs::named("provisioners", name)?;
+                let body = json!({ "templates": templates });
+                let answer = api.call(Method::PUT, &path, Some(body)).await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "updated {name}"))
+            }
+            ProvisionerCommand::Rm { name } => {
+                let path = ApiArgs::named("provisioners", name)?;
+                let answer = api.call(Method::DELETE, &path, None).await?;
+                show(ctx, api, &answer, |out, _| writeln!(out, "deleted {name}"))
+            }
+        }
+    }
+}
+
+/// One agent as `agent list` shows it.
+fn agent_row(a: &Value) -> Vec<String> {
+    let if_any = |field: &Value| field.as_str().map_or_else(String::new, |_| text(field));
+    vec![
+        text(&a["name"]),
+        owner(&a["owner"]),
+        text(&a["access"]),
+        text(&a["secrets"]),
+        if_any(&a["template"]),
+        if_any(&a["expires"]),
+    ]
+}
+
 impl AgentArgs {
     async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
         use reqwest::Method;
@@ -768,20 +855,17 @@ impl AgentArgs {
             AgentCommand::List => {
                 let answer = api.call(Method::GET, "agents", None).await?;
                 show(ctx, api, &answer, |out, a| {
-                    let rows = rows(a, |a| {
-                        vec![
-                            text(&a["name"]),
-                            owner(&a["owner"]),
-                            text(&a["access"]),
-                            text(&a["secrets"]),
-                            a["template"]
-                                .as_str()
-                                .map_or_else(String::new, |_| text(&a["template"])),
-                        ]
-                    });
+                    let rows = rows(a, agent_row);
                     table(
                         out,
-                        &["AGENT", "OWNER", "ALL-ACCESS", "SECRETS", "CLONE-OF"],
+                        &[
+                            "AGENT",
+                            "OWNER",
+                            "ALL-ACCESS",
+                            "SECRETS",
+                            "CLONE-OF",
+                            "EXPIRES",
+                        ],
                         &rows,
                     )
                 })
@@ -823,9 +907,17 @@ impl AgentArgs {
                 let answer = api.call(Method::PUT, &path, Some(body.into())).await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "updated {name}"))
             }
-            AgentCommand::Clone { from, name } => {
-                let path = format!("{}/clone", ApiArgs::named("agents", from)?);
-                let body = json!({ "name": name });
+            AgentCommand::Clone {
+                template,
+                suffix,
+                expires_in,
+            } => {
+                let path = format!("{}/clones", ApiArgs::named("agents", template)?);
+                // A part that is not given is left out, not sent as null.
+                let mut body = json!({ "suffix": suffix, "expires_in": expires_in });
+                if let Some(fields) = body.as_object_mut() {
+                    fields.retain(|_, value| !value.is_null());
+                }
                 let answer = api.call(Method::POST, &path, Some(body)).await?;
                 show(ctx, api, &answer, |out, c| credentials(out, api, c))
             }
@@ -1265,6 +1357,7 @@ runs! {
     ProxyAddressArgs => "proxy-address",
     UiArgs => "ui",
     AgentArgs => "agent",
+    ProvisionerArgs => "provisioner",
     SecretArgs => "secret",
     RuleArgs => "rule",
     UserArgs => "user",

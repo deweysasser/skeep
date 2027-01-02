@@ -402,7 +402,8 @@ async function agents() {
     const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
     return el('tr', {},
       el('td', { class: 'mono' }, link('/agents/' + encodeURIComponent(a.name), {}, () => open(a.name), a.name),
-        a.template ? el('span', { class: 'muted' }, ` clone of ${a.template}`) : null),
+        a.template ? el('span', { class: 'muted' },
+          ` clone of ${a.template}${a.expires ? ', until ' + new Date(a.expires).toLocaleString() : ''}`) : null),
       me.admin ? el('td', {}, ownerName(a.owner)) : null,
       el('td', {}, reach(a.access, settings.default_access)),
       el('td', {}, a.secrets.length),
@@ -531,10 +532,12 @@ async function agent(name) {
       : null,
     a.template ? null : el('button', {
       onclick: () => {
-        const name = prompt(`A clone of ${a.name} has its own name and token, and ` +
-          `${a.name}'s secrets and network access, whatever they come to be. Its name:`);
-        if (name) {
-          act(async () => showCredentials(await api('POST', `agents/${a.name}/clone`, { name })));
+        const suffix = prompt(`A clone of ${a.name} has its own name and token, and ` +
+          `${a.name}'s secrets and network access, whatever they come to be. ` +
+          `It is named ${a.name}-SUFFIX. The suffix (leave empty for a random one):`);
+        if (suffix !== null) {
+          act(async () => showCredentials(
+            await api('POST', `agents/${a.name}/clones`, suffix.trim() ? { suffix: suffix.trim() } : {})));
         }
       },
     }, 'Clone'),
@@ -560,7 +563,8 @@ async function agent(name) {
     return [back, head, el('p', {}, 'A clone of ',
       link('/agents/' + encodeURIComponent(a.template), { class: 'mono' }, () => open(a.template), a.template),
       '. Its secrets and network access are that agent\'s, and change when that agent\'s do. ' +
-      'Only its token and its name are its own.')];
+      'Only its token and its name are its own.',
+      a.expires ? ` It is deleted at ${new Date(a.expires).toLocaleString()}.` : '')];
   }
 
   // Secrets: only the granted ones are listed; another is found by typing its name.

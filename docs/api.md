@@ -7,6 +7,8 @@ no OpenAPI document yet.
 
 - **With the API token**: `Authorization: Bearer <token>`. The token is in `data/admin-token`. It is an
   administrator and acts for the system.
+- **With a provisioner token**: the same header. It reaches four routes and no others; see
+  [Provisioner tokens](#provisioner-tokens).
 - **With a session**: the cookie a sign-in sets, plus the session's CSRF token in `X-CSRF-Token` on anything but
   `GET`. `GET /api/v1/session` gives the token.
 
@@ -33,11 +35,15 @@ curl -H "Authorization: Bearer $T" -X POST $A/agents -d '{"name":"claude","secre
 | `PUT secrets/{name}/sharing` | `shared`, `users`, `groups` | what is left out is kept |
 | `PUT secrets/{name}/owner` | `owner` (a user id, or `null` for the system) | |
 | `DELETE secrets/{name}` | | agents granted it lose it |
-| `GET agents` | | name, owner, access, grants; for a clone also `template`, whose access and grants are the ones shown |
+| `GET agents` | | name, owner, access, grants; for a clone also `template`, whose access and grants are the ones shown, and `expires` if it has a time to go |
 | `POST agents` | `name`, `access`, `secrets` | `201` with `name`, `token`, `proxy`, `ca` |
 | `PUT agents/{name}` | `access`, `secrets` | what is left out is kept |
 | `PUT agents/{name}/owner` | `owner` | |
-| `POST agents/{name}/clone` | `name` (of the clone) | `201` as `POST agents`; the clone follows `{name}`, its template |
+| `POST agents/{template}/clones` | `suffix`, `expires_in` (seconds); both may be left out, and so may the body | `201` as `POST agents`, for a clone named `{template}-{suffix}` |
+| `GET provisioners` | | each with its `name` and `templates`; administrators only, as are the three below |
+| `POST provisioners` | `name`, `templates` | `201` with `name`, `templates` and `token`, which is shown this once |
+| `PUT provisioners/{name}` | `templates` | replaces the templates it may clone |
+| `DELETE provisioners/{name}` | | the clones it made stay until they expire or are deleted |
 | `POST agents/{name}/token` | | a new token; the old one stops working |
 | `DELETE agents/{name}` | | |
 | `GET rules` | | each with its `id` and `owner` |
@@ -110,3 +116,28 @@ taken to the screen they asked for once they are.
 Anyone who can reach the management port can read the documentation, with no token: `GET /llms.txt` is an index
 written for programs, and it links these pages as `/docs/<page>.md`, with `/skeep.example.toml`,
 `/README-TEMPLATE.md` and `/LICENSE`. The UI's header links `/llms.txt`.
+
+## Provisioner tokens
+
+A provisioner token is for a program that makes an agent for each session and deletes it afterwards. An
+administrator makes one and gives it templates: agents it may make clones of. With it, a program can do this and
+nothing more:
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `POST agents/{template}/clones` | `suffix`, `expires_in` (seconds); both may be left out | `201` with `name`, `token`, `proxy`, `ca` |
+| `GET agents` | | the clones of its templates |
+| `POST agents/{name}/token` | | a new token for one of those clones |
+| `DELETE agents/{name}` | | deletes one of those clones |
+
+`{template}` must be one of its templates, and `{name}` a clone of one; anything else is `404`, as an agent that
+does not exist is. Every other route is `403`. A clone made this way always expires: after `expires_in` seconds,
+or after a day when that is left out, and at most after 30 days. A clone follows its template (see
+[Concepts](concepts.md)), so the most a program holding this token can do is make more agents with exactly a
+template's access.
+
+```bash
+P=$(cat provisioner-token)
+curl -H "Authorization: Bearer $P" -X POST $A/agents/developer/clones -d '{"suffix":"4f2a","expires_in":3600}'
+curl -H "Authorization: Bearer $P" -X DELETE $A/agents/developer-4f2a
+```

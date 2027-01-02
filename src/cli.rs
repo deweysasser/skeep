@@ -3,8 +3,8 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::admin::{
-    AgentArgs, AuditArgs, LogArgs, ProxyAddressArgs, RuleArgs, SecretArgs, StatusArgs, UiArgs,
-    UserArgs,
+    AgentArgs, AuditArgs, LogArgs, ProvisionerArgs, ProxyAddressArgs, RuleArgs, SecretArgs,
+    StatusArgs, UiArgs, UserArgs,
 };
 use crate::commands::check::CheckArgs;
 use crate::commands::serve::ServeArgs;
@@ -54,6 +54,8 @@ pub enum Command {
     Ui(UiArgs),
     /// Manage agents through the API.
     Agent(AgentArgs),
+    /// Manage provisioner tokens, which make clones of agents, through the API.
+    Provisioner(ProvisionerArgs),
     /// Manage secrets through the API.
     Secret(SecretArgs),
     /// Manage network rules through the API.
@@ -78,6 +80,7 @@ impl Cli {
             Some(Command::ProxyAddress(args)) => args,
             Some(Command::Ui(args)) => args,
             Some(Command::Agent(args)) => args,
+            Some(Command::Provisioner(args)) => args,
             Some(Command::Secret(args)) => args,
             Some(Command::Rule(args)) => args,
             Some(Command::User(args)) => args,
