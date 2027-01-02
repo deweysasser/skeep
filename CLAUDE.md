@@ -100,6 +100,11 @@ Things that are easy to get wrong here:
   secret is on someone else's agent, and refuses a value from anyone but the owner for a user's secret.
 - What the policy says of a rule (`denied by rule N`, `rule N`) is the store's id (`Policy::numbered`), the one
   `rule rm` takes; in file mode it is the position.
+- A clone (`agent.template`) keeps nothing of its own but a name and a token. Its owner, access and grants are
+  read from its template in `load_policy` and `agents`, and `load_rules` adds it to every rule that names its
+  template. Do not copy any of that onto the clone's row, and keep every change to a clone's grants, owner or
+  rules refused (`not_a_clone`, `may_make_rule`): a clone that can differ from its template is a second agent
+  to manage.
 - A rule is changed in place (`put_rule`) only by someone who may delete the old rule and may make the new one:
   both checks, `rule_to_change` and `may_make_rule`. It stays its owner's only when the owner is who changes it;
   otherwise it is the system's, and a system rule never becomes a person's. The guard against a change that

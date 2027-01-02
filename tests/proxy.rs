@@ -800,10 +800,10 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     let (_, agents) = manage(&base, admin, Method::GET, "agents", None).await;
     assert_eq!(agents.as_array().unwrap().len(), 1);
 
-    let agent = |token: &str| {
+    let named = |name: &str, token: &str| {
         let proxy = reqwest::Proxy::all(format!("http://{}", skeep.addr))
             .unwrap()
-            .basic_auth("bot", token);
+            .basic_auth(name, token);
         reqwest::Client::builder()
             .proxy(proxy)
             .tls_certs_only([reqwest::Certificate::from_pem(skeep.ca_pem().as_bytes()).unwrap()])
@@ -812,6 +812,7 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
             .build()
             .unwrap()
     };
+    let agent = |token: &str| named("bot", token);
     let url = format!("https://localhost:{port}/v1/models");
     let client = agent(&token);
     let response = client.get(&url).send().await.unwrap();
@@ -855,6 +856,81 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
     assert!(
         agent(&token).get(&url).send().await.is_err(),
         "the old token is dead"
+    );
+    let response = agent(&new_token).get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    // A clone is another agent with its template's grants and a token of its own.
+    let (status, clone) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents/bot/clone",
+        Some(json!({ "name": "bot-2" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{clone}");
+    assert_eq!(clone["name"], "bot-2");
+    let clone_token = clone["token"].as_str().unwrap().to_string();
+    assert_ne!(clone_token, new_token);
+    let response = named("bot-2", &clone_token).get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json(response).await["headers"]["x-api-key"], CANARY);
+    // What the template loses, the clone has lost by its next request.
+    let (_, agents) = manage(&base, admin, Method::GET, "agents", None).await;
+    assert_eq!(agents[1]["name"], "bot-2");
+    assert_eq!(agents[1]["template"], "bot");
+    assert_eq!(agents[1]["secrets"], json!(["api-key"]));
+    manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot",
+        Some(json!({ "secrets": [] })),
+    )
+    .await;
+    let hits = upstream.hits();
+    let refused = named("bot-2", &clone_token).get(&url).send().await;
+    assert!(
+        refused.map_or(true, |r| r.status() == 403),
+        "the clone must not go through"
+    );
+    assert_eq!(upstream.hits(), hits);
+    let (status, answer) = manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot-2",
+        Some(json!({ "secrets": ["api-key"] })),
+    )
+    .await;
+    assert_eq!(status, 400, "{answer}");
+    manage(
+        &base,
+        admin,
+        Method::PUT,
+        "agents/bot",
+        Some(json!({ "secrets": ["api-key"] })),
+    )
+    .await;
+    let (status, answer) = manage(
+        &base,
+        admin,
+        Method::POST,
+        "agents/bot/clone",
+        Some(json!({ "name": "bot-2" })),
+    )
+    .await;
+    assert_eq!(status, 409, "{answer}");
+    let (status, _) = manage(&base, admin, Method::DELETE, "agents/bot-2", None).await;
+    assert_eq!(status, 200);
+    assert!(
+        agent(&clone_token).get(&url).send().await.is_err(),
+        "a clone's token is not the original's"
+    );
+    assert!(
+        named("bot-2", &clone_token).get(&url).send().await.is_err(),
+        "a deleted clone's token is dead"
     );
     let response = agent(&new_token).get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);

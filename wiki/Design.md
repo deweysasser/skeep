@@ -66,6 +66,7 @@ Decided while building the user model:
 - An admin may grant any secret to any agent.  Such a grant is marked as one that *stays*; any other grant ends when the agent's owner stops holding the secret.
 - A user's own secret approves its endpoint only at a public address.  This closes "any user can define a secret for an internal site and so reach it".  To open an internal site, an admin writes an allow rule for the users or groups who may reach it (e.g. "residents may reach ha.example.org"); each of them can then use their own secret there, and nobody else can.
 - A user writes network rules for their own agents only when an admin has allowed that user to.
+- An agent can be cloned.  A clone has its own name and token and follows its template: it keeps a link, not a copy, so its grants, its access and the rules that name its template are the template's at every moment.  This is what lets automation make an agent per session while a person manages one agent per role.
 - Groups are as of a person's last sign-in.  A sign-in that says nothing of groups is refused wherever groups decide anything.
 
 There MUST be a fully capable API to manage all pieces.  We will want the ability to dynamically create agents, and also dynamically assign them a set of secrets (e.g. the Anthropic key).  While users *may* create agents, I imagine that almost all will be created by automation.

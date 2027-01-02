@@ -268,6 +268,9 @@ pub struct AgentView {
     pub owner: Option<String>,
     pub access: Access,
     pub secrets: Vec<String>,
+    /// The agent this is a clone of. Its access and secrets are that agent's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// A rule and the id it is deleted by.
@@ -323,6 +326,11 @@ impl Store {
             ("grant_", "access", "TEXT NOT NULL DEFAULT '*'"),
             ("grant_", "by_admin", "INTEGER NOT NULL DEFAULT 0"),
             ("agent", "owner", OWNER),
+            (
+                "agent",
+                "template",
+                "TEXT REFERENCES agent(name) ON DELETE CASCADE",
+            ),
             ("secret", "owner", OWNER),
             ("secret", "shared", "INTEGER NOT NULL DEFAULT 0"),
             ("rule", "owner", OWNER),
@@ -597,6 +605,53 @@ impl Store {
         })
     }
 
+    /// Makes a clone of `from` and returns its token. A clone is an agent with a
+    /// name and a token of its own and nothing else of its own: its owner, its
+    /// answer about public addresses and its grants are its template's, and a rule
+    /// that names the template is a rule for it too. It keeps no copy of any of
+    /// that, so a change to the template is a change to every clone of it, and
+    /// deleting the template deletes them.
+    ///
+    /// Whoever may change an agent may clone it. A clone gives its owner nothing
+    /// the template's token did not, and loses what the template loses.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn clone_agent(
+        &mut self,
+        who: &Who,
+        from: &str,
+        name: &str,
+    ) -> Result<(Secret, Policy), Error> {
+        let detail = format!("of {from:?}");
+        self.change(who, "clone agent", name, &detail, |tx, _| {
+            own_agent(tx, who, from)?;
+            if let Some(template) = template_of(tx, from)? {
+                return Err(Error::Invalid(format!(
+                    "agent {from:?} is a clone of {template:?}; clone that"
+                )));
+            }
+            if exists(tx, "agent", name)? {
+                return Err(Error::Exists(format!("agent {name:?}")));
+            }
+            within_quota(tx, who, "agent")?;
+            let owner: Option<String> = tx.query_row(
+                "SELECT owner FROM agent WHERE name = ?1",
+                params![from],
+                |r| r.get(0),
+            )?;
+            let token = generate_token()?;
+            // Its own answer about access is never read; it says no.
+            tx.execute(
+                "INSERT INTO agent (name, token_sha256, all_access, created, owner, template) \
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5)",
+                params![name, TokenHash::of(&token).to_hex(), now(), owner, from],
+            )?;
+            Ok(token)
+        })
+    }
+
     /// Changes what an agent is granted. A part left out is kept; `secrets` replaces
     /// the whole set.
     ///
@@ -613,6 +668,7 @@ impl Store {
         let detail = grant_detail(access, secrets);
         let ((), policy) = self.change(who, "update agent", name, &detail, |tx, _| {
             own_agent(tx, who, name)?;
+            not_a_clone(tx, name)?;
             if let Some(access) = access {
                 may_define_rules(tx, who)?;
                 tx.execute(
@@ -1071,6 +1127,17 @@ impl Store {
             let Some(Owner(before)) = owner_of(tx, "agent", name)? else {
                 return Err(Error::NotFound(format!("agent {name:?}")));
             };
+            // A clone is its template's owner's, and a template's clones hold
+            // tokens its old owner knows.
+            not_a_clone(tx, name)?;
+            if tx
+                .prepare("SELECT 1 FROM agent WHERE template = ?1")?
+                .exists(params![name])?
+            {
+                return Err(Error::Invalid(format!(
+                    "agent {name:?} has clones; delete them first"
+                )));
+            }
             if before.as_deref() == owner {
                 return Ok(());
             }
@@ -1116,24 +1183,33 @@ impl Store {
     ///
     /// Fails when the store cannot be read.
     pub fn agents(&self, who: &Who) -> anyhow::Result<Vec<AgentView>> {
+        // A clone is shown with what its template has.
         let mut query = self.db.prepare(
-            "SELECT name, created, all_access, owner FROM agent \
-             WHERE ?1 IS NULL OR owner = ?1 ORDER BY name",
+            "SELECT a.name, a.created, t.all_access, a.owner, a.template \
+             FROM agent a JOIN agent t ON t.name = COALESCE(a.template, a.name) \
+             WHERE ?1 IS NULL OR a.owner = ?1 ORDER BY a.name",
         )?;
-        let rows: Vec<(String, String, i64, Option<String>)> = query
+        let rows = query
             .query_map(params![who.scope()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
             })?
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
-        for (name, created, all_access, owner) in rows {
-            let secrets = strings(&self.db, GRANTS_SHOWN, &name)?;
+        for (name, created, all_access, owner, template) in rows {
+            let secrets = strings(&self.db, GRANTS_SHOWN, template.as_deref().unwrap_or(&name))?;
             out.push(AgentView {
                 name,
                 created,
                 owner,
                 access: access_from(all_access),
                 secrets,
+                template,
             });
         }
         Ok(out)
@@ -1820,6 +1896,14 @@ fn may_make_rule(tx: &Transaction<'_>, who: &Who, rule: &RawRule) -> Result<(), 
             "agents must not be empty; leave it out".into(),
         ));
     }
+    // A clone has no rules of its own: it would no longer be as its template is.
+    for agent in rule.agents.as_deref().unwrap_or_default() {
+        if let Some(template) = template_of(tx, agent)? {
+            return Err(Error::Invalid(format!(
+                "agent {agent:?} is a clone of {template:?}; name that"
+            )));
+        }
+    }
     let count = |list: &Option<Vec<String>>| list.as_ref().map_or(0, Vec::len);
     if count(&rule.agents).max(count(&rule.users)) > MAX_RULE_NAMES {
         return Err(Error::Invalid("the rule names too many".into()));
@@ -2039,6 +2123,29 @@ fn owner_of(db: &Connection, table: &'static str, name: &str) -> Result<Option<O
 /// Whose something is: a user's, by id, or with `None` the system's.
 struct Owner(Option<String>);
 
+/// The agent `name` is a clone of, if it is one.
+fn template_of(db: &Connection, name: &str) -> Result<Option<String>, Error> {
+    Ok(db
+        .query_row(
+            "SELECT template FROM agent WHERE name = ?1",
+            params![name],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Refuses a change to what a clone is granted or whose it is: those are its
+/// template's.
+fn not_a_clone(db: &Connection, name: &str) -> Result<(), Error> {
+    match template_of(db, name)? {
+        Some(template) => Err(Error::Invalid(format!(
+            "agent {name:?} is a clone of {template:?}; change that"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Fails unless the agent exists and is the caller's. To anyone else it is not there.
 fn own_agent(db: &Connection, who: &Who, name: &str) -> Result<(), Error> {
     match owner_of(db, "agent", name)? {
@@ -2187,13 +2294,18 @@ fn load_policy(db: &Connection, key: &LessSafeKey) -> anyhow::Result<Policy> {
 
     let mut agents = Vec::new();
     {
-        let mut query =
-            db.prepare("SELECT name, token_sha256, all_access FROM agent ORDER BY name")?;
-        let rows: Vec<(String, String, i64)> = query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        // A clone has its template's access and grants, read here each time and
+        // kept nowhere, so that it cannot come to differ from its template.
+        let mut query = db.prepare(
+            "SELECT a.name, a.token_sha256, t.all_access, t.name \
+             FROM agent a JOIN agent t ON t.name = COALESCE(a.template, a.name) \
+             ORDER BY a.name",
+        )?;
+        let rows: Vec<(String, String, i64, String)> = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
-        for (name, token_sha256, all_access) in rows {
-            let secrets = strings(db, GRANTS, &name)?;
+        for (name, token_sha256, all_access, template) in rows {
+            let secrets = strings(db, GRANTS, &template)?;
             agents.push(RawAgent {
                 name,
                 token_sha256,
@@ -2266,6 +2378,22 @@ fn load_rules(db: &Connection) -> anyhow::Result<(Vec<i64>, Vec<RawRule>)> {
                 continue;
             }
             rule.agents = Some(named);
+        }
+        // A rule that names an agent names its clones.
+        if let Some(named) = rule.agents.as_mut() {
+            let mut clones = Vec::new();
+            for agent in named.iter() {
+                clones.extend(strings(
+                    db,
+                    "SELECT name FROM agent WHERE template = ?1 ORDER BY name",
+                    agent,
+                )?);
+            }
+            for clone in clones {
+                if !named.contains(&clone) {
+                    named.push(clone);
+                }
+            }
         }
         ids.push(id);
         rules.push(rule);
@@ -2970,6 +3098,169 @@ mod tests {
             decide(&policy, "sue-claw"),
             crate::policy::Decision::Deny(_)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_clone_follows_its_template() {
+        let (dir, mut store, ann, bob) = peopled("clone");
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let host = crate::net::Host::parse("nas.lan").unwrap();
+        let reaches = |policy: &Policy, bot: &str| {
+            let agent = policy.agent(bot).unwrap();
+            !matches!(
+                policy.decide(&agent, &host, lan, 443),
+                crate::policy::Decision::Deny(_)
+            )
+        };
+        let rule = |action, agents: &[&str]| RawRule {
+            description: None,
+            action,
+            host: None,
+            cidr: Some("10.0.0.5/32".into()),
+            ports: None,
+            agents: Some(agents.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
+        };
+        let shown = |store: &Store, who: &Who, bot: &str| -> (Access, Vec<String>) {
+            let all = store.agents(who).unwrap();
+            let agent = all.into_iter().find(|a| a.name == bot).unwrap();
+            (agent.access, agent.secrets)
+        };
+        let secrets = |policy: &Policy, bot: &str| -> Vec<String> {
+            let agent = policy.agent(bot).unwrap();
+            agent
+                .secrets
+                .iter()
+                .map(|g| g.secret.name.clone())
+                .collect()
+        };
+
+        // A clone has the template's access, grants and rules, and its own token.
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store
+            .update_agent(
+                &ann,
+                "ann-bot",
+                Some(Access::Yes),
+                Some(&["ann-key:GET".into()]),
+            )
+            .unwrap();
+        let (id, _) = store
+            .add_rule(&ann, &rule(RawAction::Allow, &["ann-bot"]))
+            .unwrap();
+        let (token, policy) = store.clone_agent(&ann, "ann-bot", "ann-two").unwrap();
+        let (old, new) = (
+            policy.agent("ann-bot").unwrap(),
+            policy.agent("ann-two").unwrap(),
+        );
+        assert!(new.all_access && reaches(&policy, "ann-two"));
+        assert_eq!(new.token.to_hex(), TokenHash::of(&token).to_hex());
+        assert_ne!(new.token.to_hex(), old.token.to_hex());
+        assert_eq!(secrets(&policy, "ann-two"), ["ann-key"]);
+        assert_eq!(
+            shown(&store, &ann, "ann-two"),
+            shown(&store, &ann, "ann-bot")
+        );
+        let agents = store.agents(&ann).unwrap();
+        let two = agents.iter().find(|a| a.name == "ann-two").unwrap();
+        assert_eq!(two.owner.as_deref(), Some("ann"));
+        assert_eq!(two.template.as_deref(), Some("ann-bot"));
+        // The rule is kept as it was written: it names the template.
+        let rules = store.rules(&ann).unwrap();
+        assert!(rules.len() == 1 && rules[0].id == id);
+        assert_eq!(rules[0].rule.agents.as_deref().unwrap(), ["ann-bot"]);
+
+        // A change to the template is a change to the clone, at once.
+        let policy = store
+            .update_agent(&ann, "ann-bot", Some(Access::No), Some(&[]))
+            .unwrap();
+        assert!(!policy.agent("ann-two").unwrap().all_access);
+        assert_eq!(secrets(&policy, "ann-two"), Vec::<String>::new());
+        let policy = store.delete_rule(&ann, id).unwrap();
+        assert!(!reaches(&policy, "ann-two"));
+        let (id, policy) = store
+            .add_rule(&ann, &rule(RawAction::Allow, &["ann-bot"]))
+            .unwrap();
+        assert!(reaches(&policy, "ann-two"));
+        // A rule that denies the template denies the clone, whoever made it.
+        let (deny, policy) = store
+            .add_rule(&sys(), &rule(RawAction::Deny, &["ann-bot"]))
+            .unwrap();
+        assert!(!reaches(&policy, "ann-bot") && !reaches(&policy, "ann-two"));
+        let policy = store.delete_rule(&sys(), deny).unwrap();
+        assert!(reaches(&policy, "ann-two"));
+        // So does a grant that stays, and it goes when the template loses it.
+        let policy = store
+            .update_agent(&sys(), "ann-bot", None, Some(&["sys-key!".into()]))
+            .unwrap();
+        assert_eq!(secrets(&policy, "ann-two"), ["sys-key"]);
+        let policy = store
+            .update_agent(&sys(), "ann-bot", None, Some(&["ann-key".into()]))
+            .unwrap();
+        assert_eq!(secrets(&policy, "ann-two"), ["ann-key"]);
+
+        // A clone has nothing of its own to change, and no rule names one.
+        assert!(matches!(
+            store.update_agent(&ann, "ann-two", Some(Access::Yes), None),
+            Err(Error::Invalid(_))
+        ));
+        assert!(
+            store
+                .update_agent(&ann, "ann-two", None, Some(&["ann-key".into()]))
+                .is_err()
+        );
+        assert!(
+            store
+                .add_rule(&ann, &rule(RawAction::Allow, &["ann-two"]))
+                .is_err()
+        );
+        assert!(
+            store
+                .put_rule(&ann, id, &rule(RawAction::Allow, &["ann-bot", "ann-two"]))
+                .is_err()
+        );
+        // Neither it nor its template is given to someone else.
+        for bot in ["ann-two", "ann-bot"] {
+            assert!(
+                store.set_agent_owner(&sys(), bot, Some("bob")).is_err(),
+                "{bot}"
+            );
+        }
+        // Its token is replaced like any other.
+        let (again, policy) = store.rotate_agent_token(&ann, "ann-two").unwrap();
+        assert!(policy.agent("ann-two").unwrap().token.matches(&again));
+        assert!(!policy.agent("ann-two").unwrap().token.matches(&token));
+
+        // Not someone else's agent, not a clone of a clone, not onto a name that
+        // is taken, not of an agent that is not there.
+        for (who, from, name) in [
+            (&bob, "ann-bot", "bob-two"),
+            (&ann, "ann-two", "ann-three"),
+            (&ann, "ann-bot", "ann-two"),
+            (&ann, "ann-bot", "bob-bot"),
+            (&ann, "nobody", "ann-three"),
+            (&ann, "ann-bot", "bad name"),
+        ] {
+            assert!(store.clone_agent(who, from, name).is_err(), "{from} {name}");
+        }
+        assert_eq!(store.agents(&sys()).unwrap().len(), 4);
+
+        // A clone goes alone, even with an administrator's rule on its template;
+        // the template takes its clones with it.
+        store
+            .add_rule(&sys(), &rule(RawAction::Deny, &["sys-bot"]))
+            .unwrap();
+        store.clone_agent(&sys(), "sys-bot", "sys-two").unwrap();
+        store.clone_agent(&ann, "ann-bot", "ann-three").unwrap();
+        let policy = store.delete_agent(&ann, "ann-three").unwrap();
+        assert!(policy.agent("ann-three").is_none() && policy.agent("ann-two").is_some());
+        let policy = store.delete_agent(&ann, "ann-bot").unwrap();
+        assert!(policy.agent("ann-bot").is_none() && policy.agent("ann-two").is_none());
+        assert!(policy.agent("sys-two").is_some());
+        assert!(store.agents(&ann).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

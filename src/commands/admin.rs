@@ -110,6 +110,15 @@ pub enum AgentCommand {
         #[arg(long, conflicts_with = "secrets")]
         no_secrets: bool,
     },
+    /// Make a clone of an agent and print its token, which is shown once. A clone
+    /// has its own name and token; its access, grants and rules are its
+    /// template's, now and whenever the template changes.
+    Clone {
+        /// The agent to clone: the template.
+        from: String,
+        /// The name of the clone.
+        name: String,
+    },
     /// Replace an agent's token. The old one stops working.
     Token { name: String },
     /// Give an agent to a user, by their id from `user list`, or to `system`.
@@ -765,9 +774,16 @@ impl AgentArgs {
                             owner(&a["owner"]),
                             text(&a["access"]),
                             text(&a["secrets"]),
+                            a["template"]
+                                .as_str()
+                                .map_or_else(String::new, |_| text(&a["template"])),
                         ]
                     });
-                    table(out, &["AGENT", "OWNER", "ALL-ACCESS", "SECRETS"], &rows)
+                    table(
+                        out,
+                        &["AGENT", "OWNER", "ALL-ACCESS", "SECRETS", "CLONE-OF"],
+                        &rows,
+                    )
                 })
             }
             AgentCommand::Add {
@@ -806,6 +822,12 @@ impl AgentArgs {
                 let path = ApiArgs::named("agents", name)?;
                 let answer = api.call(Method::PUT, &path, Some(body.into())).await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "updated {name}"))
+            }
+            AgentCommand::Clone { from, name } => {
+                let path = format!("{}/clone", ApiArgs::named("agents", from)?);
+                let body = json!({ "name": name });
+                let answer = api.call(Method::POST, &path, Some(body)).await?;
+                show(ctx, api, &answer, |out, c| credentials(out, api, c))
             }
             AgentCommand::Token { name } => {
                 let path = format!("{}/token", ApiArgs::named("agents", name)?);

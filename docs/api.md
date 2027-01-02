@@ -33,10 +33,11 @@ curl -H "Authorization: Bearer $T" -X POST $A/agents -d '{"name":"claude","secre
 | `PUT secrets/{name}/sharing` | `shared`, `users`, `groups` | what is left out is kept |
 | `PUT secrets/{name}/owner` | `owner` (a user id, or `null` for the system) | |
 | `DELETE secrets/{name}` | | agents granted it lose it |
-| `GET agents` | | name, owner, access, grants |
+| `GET agents` | | name, owner, access, grants; for a clone also `template`, whose access and grants are the ones shown |
 | `POST agents` | `name`, `access`, `secrets` | `201` with `name`, `token`, `proxy`, `ca` |
 | `PUT agents/{name}` | `access`, `secrets` | what is left out is kept |
 | `PUT agents/{name}/owner` | `owner` | |
+| `POST agents/{name}/clone` | `name` (of the clone) | `201` as `POST agents`; the clone follows `{name}`, its template |
 | `POST agents/{name}/token` | | a new token; the old one stops working |
 | `DELETE agents/{name}` | | |
 | `GET rules` | | each with its `id` and `owner` |
