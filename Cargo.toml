@@ -51,6 +51,15 @@ lto = true
 codegen-units = 1
 strip = true
 
+# For an image to try on a machine of one's own: `make image IMAGE_PROFILE=quick`. It is
+# optimized, but without the link-time pass over everything that makes a release
+# build take minutes for a one-line change. Nothing that is released is built so.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
+
 [lints.rust]
 unsafe_code = "forbid"
 

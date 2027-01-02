@@ -29,6 +29,7 @@ make deny         # cargo-deny (install with `make tools`)
 cargo test --test proxy                  # end-to-end proxy tests only
 cargo test -- injects_the_secret         # one test by name
 cargo run -- check --config skeep.toml    # validate a configuration
+make image IMAGE_PROFILE=quick            # an image to try, built without LTO (under a minute once warm); never released
 ```
 
 `cargo` is in `~/.cargo/bin`, which is not always on `PATH` in this environment.
