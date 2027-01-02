@@ -86,7 +86,8 @@ skeep rule rm ID
 skeep rule default [allow|deny]      # what an agent may reach when it does not say
 ```
 
-`TARGET` is a host (`intranet.example`, `*.example.com`), an address or a range (`10.0.0.0/8`). With no
+`TARGET` is a host (`intranet.example`, `*.example.com`, `derp*.example.com`), an address or a range
+(`10.0.0.0/8`). With no
 `--agent`, `--user` or `--group` the rule is for every agent.
 
 `rule edit` changes what is given and keeps the rest; the rule keeps its id. A list that is given replaces the one

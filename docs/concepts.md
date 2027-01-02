@@ -106,6 +106,25 @@ At the next request. An intercepted connection is judged again at each request. 
 WebSocket inside an intercepted one, is judged again when the policy changes and closed if it is no longer
 allowed; a WebSocket opened with a secret is closed by any change to the policy.
 
+## Host patterns
+
+A binding's host and a rule's host are written one of three ways:
+
+- `api.example.com`: that name.
+- `*.example.com`: every name below `example.com`, at any depth, and not `example.com` itself.
+- `derp*.example.com`, `mirror-*.p*.example.com`: a `*` inside a label stands for any run of characters, none
+  included, in that one label. It never stands for a dot, so `derp*.example.com` matches `derp7.example.com` and
+  not `derp7.x.example.com`. A label that is only `*` is exactly one label. The last two labels hold no `*`, a
+  pattern holds at most four, and a leading `*.` cannot be combined with another.
+
+A pattern is as safe as the domain it ends in. Where anyone can register a name under that domain
+(`api*.co.uk`, `mybucket-*.s3.amazonaws.com`, `myorg-*.github.io`), a stranger can make a name that fits, and a
+secret bound to the pattern is sent there. Use a wildcard only under a domain whose every name is one owner's. A
+pattern with a `*` inside has at most ten labels.
+
+Two bindings that could write the same header on the same request are refused. With a `*` inside a label this
+check may refuse two patterns that no name fits both; write them apart.
+
 ## Limits
 
 - A secret has at most 16 bindings; an agent at most 32 secrets. Any number of agents may use one secret.

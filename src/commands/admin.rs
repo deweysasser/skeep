@@ -138,7 +138,7 @@ pub enum SecretCommand {
     /// is replaced by the one described. With --keep-value, only the binding changes.
     Set {
         name: String,
-        /// Host the secret is sent to: `api.example.com` or `*.example.com`.
+        /// Host the secret is sent to: `api.example.com`, `*.example.com` or `api*.example.com`.
         #[arg(long, requires = "header")]
         host: Option<String>,
         #[arg(long, default_value_t = 443)]
@@ -211,7 +211,8 @@ pub struct RuleEdit {
     /// `allow` or `deny`.
     #[arg(long, value_parser = ["allow", "deny"])]
     pub action: Option<String>,
-    /// A host (`intranet.example`, `*.example.com`) or an address range (`10.0.0.0/8`).
+    /// A host (`intranet.example`, `*.example.com`, `derp*.example.com`) or an address
+    /// range (`10.0.0.0/8`).
     #[arg(long, value_name = "TARGET")]
     pub target: Option<String>,
     /// Only these ports, in place of the ones it has; repeat for more.
@@ -259,7 +260,8 @@ pub enum RuleCommand {
         /// `allow` or `deny`.
         #[arg(value_parser = ["allow", "deny"])]
         action: String,
-        /// A host (`intranet.example`, `*.example.com`) or an address range (`10.0.0.0/8`).
+        /// A host (`intranet.example`, `*.example.com`, `derp*.example.com`) or an address
+        /// range (`10.0.0.0/8`).
         target: String,
         /// Only this port; repeat for more.
         #[arg(long = "port", value_name = "PORT")]

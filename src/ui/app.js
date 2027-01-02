@@ -98,7 +98,11 @@ async function start() {
   if (!token) {
     // No token: perhaps the browser holds a session from signing in.
     const response = await fetch('/api/v1/session').catch(() => null);
-    if (!response || !response.ok) return forget();
+    if (!response || !response.ok) {
+      // Signing in comes back to the first page. Where they were headed is kept.
+      if (location.pathname !== '/') sessionStorage.setItem('skeep-return', location.pathname);
+      return forget();
+    }
     session = await response.json();
   }
   try {
@@ -116,13 +120,103 @@ async function start() {
     'proxy ', el('code', { id: 'proxy-url' }, reachable(status.proxy)), ' · ',
     el('a', { href: status.ca, download: 'skeep-ca.pem' }, 'CA certificate'),
     ' · ', status.version);
-  show(tab);
+  const headed = sessionStorage.getItem('skeep-return');
+  sessionStorage.removeItem('skeep-return');
+  route(location.pathname === '/' && headed ? headed : location.pathname);
+  arriving = true;
+  await enter();
+  arriving = false;
 }
 
 const views = {
   Agents: agents, Secrets: secrets, Rules: rules, Activity: activity, Users: users, Audit: audit, Settings: settings,
 };
 const adminOnly = ['Users', 'Audit', 'Settings'];
+
+// Every screen has an address: /agents, /agents/NAME, /secrets/NAME, /rules/ID and
+// so on. The address is worked out from what is shown, and what is shown from the
+// address, so a link to a screen opens that screen.
+function address() {
+  const base = '/' + tab.toLowerCase();
+  if (selected && (tab === 'Agents' || tab === 'Secrets')) return base + '/' + encodeURIComponent(selected);
+  if (editing && tab === 'Rules') return base + '/' + editing.id;
+  return base;
+}
+
+// Sets what is shown from an address. One that names nothing known is the first tab.
+function route(path) {
+  const [first, second] = path.split('/').filter(Boolean);
+  const name = Object.keys(views).find((v) => v.toLowerCase() === first);
+  tab = name && (me.admin || !adminOnly.includes(name)) ? name : 'Agents';
+  selected = null;
+  editing = null;
+  drafted = null;
+  let item = null;
+  try {
+    item = second ? decodeURIComponent(second) : null;
+  } catch (e) {
+    item = null;
+  }
+  if (item && (tab === 'Agents' || tab === 'Secrets')) selected = item;
+  if (item && tab === 'Rules' && /^\d+$/.test(item)) editing = { id: Number(item) };
+}
+
+// Puts the address of what is shown in the address bar. Going somewhere adds to the
+// history; being sent on from an address that named nothing does not.
+let arriving = false;
+function sync() {
+  const now = address();
+  if (location.pathname === now) return;
+  if (arriving || location.pathname === '/') history.replaceState(null, '', now);
+  else history.pushState(null, '', now);
+}
+
+// A link to a screen: a real address, so that it can be copied or opened in another
+// tab, which goes there without loading the page again when it is simply clicked.
+function link(href, props, go, ...children) {
+  return el('a', {
+    ...props,
+    href,
+    onclick: (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
+      e.preventDefault();
+      go();
+    },
+  }, ...children);
+}
+
+// Counts the screens asked for and the draws begun, so that an answer that comes
+// back after a later one was asked for is dropped, and not drawn over it.
+let entered = 0;
+let drawn = 0;
+
+// Draws the tabs and the screen for what is shown now.
+async function enter() {
+  const mine = ++entered;
+  clearInterval(timer);
+  $('message').textContent = '';
+  $('tabs').replaceChildren(...Object.keys(views)
+    .filter((v) => me.admin || !adminOnly.includes(v))
+    .map((v) => link('/' + v.toLowerCase(), { class: v === tab ? 'on' : '' }, () => show(v), v)));
+  await redraw();
+  // Someone went elsewhere meanwhile: the timer is theirs to set.
+  if (mine !== entered) return;
+  clearInterval(timer);
+  const marked = document.querySelector('#view tr.marked');
+  if (marked) marked.scrollIntoView({ block: 'center' });
+  // The list is kept fresh, but not under someone who is marking text in it.
+  if (tab === 'Activity') {
+    timer = setInterval(() => { if (getSelection().isCollapsed) redraw(); }, 2000);
+  }
+}
+
+window.addEventListener('popstate', async () => {
+  if ($('app').hidden) return;
+  route(location.pathname);
+  arriving = true;
+  await enter();
+  arriving = false;
+});
 
 // The proxy's address as someone can use it. Where no address has been set and the
 // proxy listens on every address, that is the name this page was reached by.
@@ -160,13 +254,7 @@ async function show(name, rule, draft) {
   selected = null;
   editing = rule || null;
   drafted = draft || null;
-  clearInterval(timer);
-  $('message').textContent = '';
-  $('tabs').replaceChildren(...Object.keys(views)
-    .filter((v) => me.admin || !adminOnly.includes(v))
-    .map((v) => el('button', { class: v === tab ? 'on' : '', onclick: () => show(v) }, v)));
-  await redraw();
-  if (name === 'Activity') timer = setInterval(redraw, 2000);
+  await enter();
   if (drafted) {
     const form = document.querySelector('#view form.add');
     if (form) form.scrollIntoView({ block: 'nearest' });
@@ -176,7 +264,24 @@ async function show(name, rule, draft) {
 async function redraw() {
   try {
     if (me.admin) people = await api('GET', 'users');
-    $('view').replaceChildren(...await views[tab]());
+    const mine = ++drawn;
+    const screen = await views[tab]();
+    if (mine !== drawn) return;
+    // Whoever is typing in a table's filter goes on typing in it. Where they are in
+    // it is read now, after the wait, so that what they typed meanwhile is counted.
+    const at = document.activeElement;
+    const typing = at && at.dataset && at.dataset.filter
+      ? { key: at.dataset.filter, start: at.selectionStart, end: at.selectionEnd } : null;
+    $('view').replaceChildren(...screen);
+    sync();
+    if (typing) {
+      const again = [...document.querySelectorAll('#view input[data-filter]')]
+        .find((i) => i.dataset.filter === typing.key);
+      if (again) {
+        again.focus();
+        again.setSelectionRange(typing.start, typing.end);
+      }
+    }
   } catch (e) {
     $('message').textContent = e.message;
   }
@@ -193,11 +298,69 @@ async function act(change) {
   }
 }
 
+// How each table is sorted and filtered, kept while the page is open so that a
+// redraw, or the activity list refreshing, does not undo it.
+const tables = {};
+
+// A table whose columns sort when their heading is clicked, with a box that keeps
+// only the rows holding what is typed. A cell sorts by its `data-sort` if it has
+// one, else by its text. Sorting and filtering work on what is already on the
+// page and ask the server nothing.
 function table(head, rows) {
   if (!rows.length) return el('p', { class: 'muted' }, 'None yet.');
-  return el('table', {},
-    el('thead', {}, el('tr', {}, head.map((h) => el('th', {}, h)))),
-    el('tbody', {}, rows));
+  const key = `${tab}/${selected || ''}/${head.join('|')}`;
+  const state = tables[key] || (tables[key] = { by: null, down: false, filter: '' });
+  const body = el('tbody', {});
+  const count = el('span', { class: 'muted' });
+  const value = (row, i) => {
+    const cell = row.cells[i];
+    return cell ? (cell.dataset.sort || cell.textContent) : '';
+  };
+  // What a row says, without its buttons: "Delete" is on every row.
+  const says = (row) => [...row.cells].filter((c) => !c.classList.contains('actions'))
+    .map((c) => c.textContent).join(' ').toLowerCase();
+  const heads = head.map((h, i) => {
+    if (!h) return el('th', {});
+    return el('th', { class: 'sorts', title: 'Sort by this column', onclick: () => {
+      // First click sorts up, the second down, the third puts the order back.
+      if (state.by !== i) Object.assign(state, { by: i, down: false });
+      else if (!state.down) state.down = true;
+      else state.by = null;
+      draw();
+    } }, h, el('span', { class: 'arrow' }));
+  });
+  function draw() {
+    const wanted = state.filter.trim().toLowerCase();
+    // The row someone was sent to is shown whatever the filter says.
+    let shown = rows.filter((r) => !wanted || r.classList.contains('marked') || says(r).includes(wanted));
+    if (state.by != null) {
+      const sign = state.down ? -1 : 1;
+      shown = [...shown].sort((a, b) => sign * value(a, state.by)
+        .localeCompare(value(b, state.by), undefined, { numeric: true, sensitivity: 'base' }));
+    }
+    body.replaceChildren(...shown);
+    heads.forEach((th, i) => {
+      const arrow = th.querySelector('.arrow');
+      if (arrow) arrow.textContent = state.by === i ? (state.down ? ' ▼' : ' ▲') : '';
+    });
+    count.textContent = wanted ? `${shown.length} of ${rows.length}` : '';
+  }
+  // A short table inside one agent's or secret's screen does without the box.
+  const box = !selected || rows.length > 5 || state.filter
+    ? el('div', { class: 'filter' },
+      el('input', {
+        type: 'search', placeholder: 'Filter', 'aria-label': 'Filter this table', autocomplete: 'off',
+        'data-filter': key, value: state.filter,
+        oninput: (e) => { state.filter = e.target.value; draw(); },
+      }), count)
+    : null;
+  draw();
+  const made = el('div', { class: 'table' }, box,
+    el('table', {}, el('thead', {}, el('tr', {}, heads)), body));
+  // More rows, for a list that is fetched a page at a time: they are sorted and
+  // filtered with the rest.
+  made.add = (more) => { rows.push(...more); draw(); };
+  return made;
 }
 
 function field(label, props) {
@@ -238,7 +401,7 @@ async function agents() {
   const rows = all.map((a) => {
     const own = allRules.filter((r) => r.agents && r.agents.includes(a.name)).length;
     return el('tr', {},
-      el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(a.name); } }, a.name)),
+      el('td', { class: 'mono' }, link('/agents/' + encodeURIComponent(a.name), {}, () => open(a.name), a.name)),
       me.admin ? el('td', {}, ownerName(a.owner)) : null,
       el('td', {}, reach(a.access, settings.default_access)),
       el('td', {}, a.secrets.length),
@@ -331,7 +494,7 @@ async function agent(name) {
     return agents();
   }
   const put = (change) => act(() => api('PUT', 'agents/' + a.name, change));
-  const back = el('a', { href: '#', onclick: (e) => { e.preventDefault(); selected = null; redraw(); } }, '← All agents');
+  const back = link('/agents', {}, () => { selected = null; redraw(); }, '← All agents');
 
   const head = el('div', { class: 'bar' },
     el('h2', { class: 'mono' }, a.name),
@@ -346,7 +509,12 @@ async function agent(name) {
     el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete agent ${a.name}?`) &&
-        act(async () => { await api('DELETE', 'agents/' + a.name); selected = null; }),
+        act(async () => {
+          await api('DELETE', 'agents/' + a.name);
+          selected = null;
+          // Its address is of nothing now, and is not one to come back to.
+          history.replaceState(null, '', address());
+        }),
     }, 'Delete agent'));
 
   // Secrets: only the granted ones are listed; another is found by typing its name.
@@ -433,7 +601,7 @@ async function agent(name) {
     },
   },
     el('select', { name: 'action' }, el('option', {}, 'allow'), el('option', {}, 'deny')),
-    el('input', { name: 'target', required: true, placeholder: 'host, *.domain or 10.0.0.0/8' }),
+    el('input', { name: 'target', required: true, placeholder: 'host, *.domain, api*.domain or 10.0.0.0/8' }),
     el('input', { name: 'ports', placeholder: 'ports (any)' }),
     el('input', { name: 'description', maxlength: 256, placeholder: 'description (optional)' }),
     el('button', {}, 'Add'));
@@ -589,7 +757,7 @@ function describe(b, grant) {
 function bindingFields(b) {
   b = b || { port: 443, header: 'Authorization', format: 'Bearer {secret}', methods: ['write'] };
   return [
-    field('Host (api.example.com or *.example.com)', { name: 'host', required: true, value: b.host }),
+    field('Host (api.example.com, *.example.com or api*.example.com)', { name: 'host', required: true, value: b.host }),
     field('Port', { name: 'port', type: 'number', value: String(b.port), min: '1', max: '65535' }),
     field('Path prefix (optional)', { name: 'path', placeholder: '/v1', value: b.path }),
     field('Header', { name: 'header', required: true, value: b.header }),
@@ -631,7 +799,7 @@ async function secrets() {
   if (selected) return secret(selected);
   const all = await api('GET', 'secrets');
   const rows = all.map((s) => el('tr', {},
-    el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); open(s.name); } }, s.name)),
+    el('td', { class: 'mono' }, link('/secrets/' + encodeURIComponent(s.name), {}, () => open(s.name), s.name)),
     el('td', {}, standing(s)),
     el('td', { class: 'mono' }, s.bindings.map((b) => el('div', {}, describe(b)))),
     el('td', {}, s.agents.length),
@@ -700,7 +868,7 @@ async function secret(name) {
     selected = null;
     return secrets();
   }
-  const back = el('a', { href: '#', onclick: (e) => { e.preventDefault(); selected = null; redraw(); } }, '← All secrets');
+  const back = link('/secrets', {}, () => { selected = null; redraw(); }, '← All secrets');
   const granted = [
     el('h3', {}, `Granted to (${s.agents.length})`),
     s.agents.length
@@ -728,7 +896,11 @@ async function secret(name) {
     el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete secret ${s.name}? Agents lose it.`) &&
-        act(async () => { await api('DELETE', 'secrets/' + s.name); selected = null; }),
+        act(async () => {
+          await api('DELETE', 'secrets/' + s.name);
+          selected = null;
+          history.replaceState(null, '', address());
+        }),
     }, 'Delete secret'));
 
   const value = el('form', {
@@ -807,7 +979,10 @@ async function rules() {
     el('p', { class: 'muted' }, me.admin
       ? 'Each agent follows this unless its own screen says Yes or No. Private addresses always need an allow rule.'
       : 'Set by an administrator.'));
-  const rows = all.map((r) => el('tr', {},
+  // The rule the address names: opened in the form when it is the caller's to
+  // change, and marked in the list either way.
+  const asked = editing ? editing.id : null;
+  const rows = all.map((r) => el('tr', { class: r.id === asked ? 'marked' : '' },
     el('td', {}, r.id),
     el('td', { class: r.action }, r.action),
     el('td', { class: 'mono' }, r.host || r.cidr),
@@ -820,9 +995,11 @@ async function rules() {
         el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Delete')]
       : el('span', { class: 'muted' }, 'set by an administrator'))));
 
-  // The rule being changed, as it is now; gone if someone deleted it meanwhile.
-  const old = editing && all.find((r) => r.id === editing.id && r.mine);
-  editing = old || null;
+  // The rule the address names, as it is now; gone if someone deleted it meanwhile.
+  // It stays named, and marked in the list, whether or not it is the caller's to
+  // change; the form changes it only when it is.
+  editing = (editing && all.find((r) => r.id === editing.id)) || null;
+  const old = editing && editing.mine ? editing : null;
   const was = old || (drafted && drafted.rule) || {};
   const choice = (value) => el('option', { selected: was.action === value }, value);
 
@@ -858,7 +1035,7 @@ async function rules() {
         'owner you trust.')
       : null,
     el('label', {}, 'Action', el('select', { name: 'action' }, choice('allow'), choice('deny'))),
-    field('Host, *.domain or address range', {
+    field('Host, *.domain, api*.domain or address range', {
       name: 'target', required: true, placeholder: '10.0.0.0/8', value: was.host || was.cidr }),
     field('Ports (optional)', { name: 'ports', placeholder: '443, 8443', value: (was.ports || []).join(', ') }),
     me.admin
@@ -906,15 +1083,15 @@ async function users() {
       onclick: () => confirm(`Forget the groups ${called(u)} had when they last signed in?`) &&
         act(() => api('DELETE', 'users/' + encodeURIComponent(u.id) + '/groups')),
     }, 'Clear')) : null),
-    el('td', {}, el('input', {
+    el('td', { 'data-sort': u.admitted ? 'yes' : 'no' }, el('input', {
       type: 'checkbox', checked: u.admitted, onchange: (e) => put(u, { admitted: e.target.checked }),
     })),
-    el('td', {}, el('input', {
+    el('td', { 'data-sort': u.rules ? 'yes' : 'no' }, el('input', {
       type: 'checkbox', checked: u.rules, onchange: (e) => put(u, { rules: e.target.checked }),
     })),
     el('td', {}, u.agents),
     el('td', {}, u.secrets),
-    el('td', {}, new Date(u.seen).toLocaleString()),
+    el('td', { 'data-sort': u.seen }, new Date(u.seen).toLocaleString()),
     el('td', { class: 'actions' }, el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete ${called(u)}, with their ${u.agents} agents and ${u.secrets} secrets?`) &&
@@ -958,6 +1135,16 @@ async function settings() {
   return [form];
 }
 
+// Text that speaks of a rule by its number, with each such mention a link to the rule.
+function ruleLinks(text) {
+  return String(text).split(/(\brule \d+)/).map((part) => {
+    const found = /^rule (\d+)$/.exec(part);
+    if (!found) return part;
+    const id = Number(found[1]);
+    return link('/rules/' + id, {}, () => show('Rules', { id }), part);
+  });
+}
+
 async function activity() {
   const all = await api('GET', 'activity?limit=1000');
   // A line leads to the form for a rule or a secret about where it went, filled
@@ -977,11 +1164,11 @@ async function activity() {
   return [
     el('p', { class: 'muted' }, 'What the proxy has just done, newest first. Only the most recent 500 are kept, in memory.'),
     table(['Time', 'Agent', 'Destination', 'Decision', 'Detail', ''], all.map((e) => el('tr', {},
-      el('td', {}, time(e.time)),
+      el('td', { 'data-sort': e.time }, time(e.time)),
       el('td', { class: 'mono' }, e.agent),
       el('td', { class: 'mono' }, `${e.host}:${e.port}`),
       el('td', { class: e.decision }, e.decision),
-      el('td', { class: 'mono' }, e.detail),
+      el('td', { class: 'mono' }, ruleLinks(e.detail)),
       el('td', { class: 'actions' },
         me.rules ? el('button', { title: 'Start an allow rule for this agent and destination', onclick: () => allow(e) },
           'Allow…') : null,
@@ -994,7 +1181,7 @@ async function activity() {
 async function audit() {
   const PAGE = 200;
   const row = (a) => el('tr', {},
-    el('td', {}, new Date(a.time).toLocaleString()),
+    el('td', { 'data-sort': a.time }, new Date(a.time).toLocaleString()),
     el('td', {}, a.actor),
     el('td', {}, a.action),
     el('td', { class: 'mono' }, a.target),
@@ -1007,7 +1194,7 @@ async function audit() {
       $('message').textContent = '';
       try {
         last = await api('GET', `audit?limit=${PAGE}&before=${last[last.length - 1].id}`);
-        list.querySelector('tbody').append(...last.map(row));
+        list.add(last.map(row));
         older.hidden = last.length < PAGE;
       } catch (e) {
         $('message').textContent = e.message;

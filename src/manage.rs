@@ -98,6 +98,25 @@ const DOCS: &[(&str, &str, &str)] = &[
     ("/LICENSE", PLAIN, include_str!("../LICENSE")),
 ];
 
+/// Whether a path is the address of a screen of the UI: a tab, or one thing on it.
+/// What is after the tab's name is read by the page, which asks the API for it as
+/// whoever is signed in.
+fn is_page(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (tab, item, more) = (parts.next(), parts.next(), parts.next());
+    let one = item.is_none_or(|i| !i.is_empty() && i.len() <= 256);
+    more.is_none()
+        && one
+        && match tab {
+            Some("agents" | "secrets" | "rules") => true,
+            Some("activity" | "users" | "audit" | "settings") => item.is_none(),
+            _ => false,
+        }
+}
+
 /// The index as an instance serves it: everything before the part about the code, which links files that are
 /// only in the repository.
 fn llms_txt() -> &'static str {
@@ -643,6 +662,8 @@ impl Manage {
         }
         let (kind, body) = match path {
             "/" => ("text/html; charset=utf-8", INDEX_HTML),
+            // Every screen of the UI has an address, and each is the one page.
+            page if is_page(page) => ("text/html; charset=utf-8", INDEX_HTML),
             "/app.js" => ("text/javascript; charset=utf-8", APP_JS),
             "/app.css" => ("text/css; charset=utf-8", APP_CSS),
             "/ca.pem" => ("application/x-pem-file", self.ca_pem.as_str()),
@@ -1162,6 +1183,40 @@ mod tests {
                 format!("/{}", parts.join("/"))
             })
             .collect()
+    }
+
+    #[test]
+    fn the_screens_of_the_ui_have_addresses_and_nothing_else_is_a_page() {
+        for page in [
+            "/agents",
+            "/agents/Updates",
+            "/secrets/github",
+            "/rules",
+            "/rules/3",
+            "/activity",
+            "/users",
+            "/audit",
+            "/settings",
+            "/agents/a%20b",
+        ] {
+            assert!(is_page(page), "{page}");
+        }
+        for other in [
+            "/",
+            "/agents/",
+            "/agents/a/b",
+            "/activity/1",
+            "/settings/x",
+            "/api",
+            "/api/v1/agents",
+            "/auth/login",
+            "/docs/api.md",
+            "/agentsx",
+            "/ca.pem",
+            "//agents",
+        ] {
+            assert!(!is_page(other), "{other}");
+        }
     }
 
     #[test]

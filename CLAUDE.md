@@ -84,6 +84,9 @@ Things that are easy to get wrong here:
 - A destination is judged in one place, `destination` in `proxy.rs`, for a new connection and for an open one.
 - The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first. A relay
   of raw bytes (passthrough, or an upgrade) has no request to judge, so it runs in a `select!` with `revoked`.
+- Every UI screen has an address (`/agents/NAME`, `/rules/ID`, ...). `is_page` in `manage.rs` serves the one page
+  for each, and `address`/`route` in `app.js` are the only two places that map state to a path and back; a new
+  screen goes in all three. Tables sort and filter on the page (`table` in `app.js`), never by asking the API.
 - The UI has no private endpoints and puts server data on the page as text only (`textContent`, never markup). The
   page's CSP allows no inline script.
 - A secret value never goes into an API answer, the audit log or the activity list. A CLI never takes one as an
@@ -105,6 +108,9 @@ Things that are easy to get wrong here:
   A description is shown only with the whole rule (`Store::rules`).
 - A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
   widened to every agent.
+- A `*` inside a host pattern (`HostPattern::Glob`) never crosses a dot and never sits in the last two labels.
+  `overlaps` may say yes too often for such patterns and must never say no wrongly: it guards against two bindings
+  writing one header.
 - A `Cidr` matches an address as the destination it stands for (`contains`). Only a deny rule also matches the
   address as written (`covers`).
 - Sign-ins in progress live in a sealed cookie, sessions in memory with a cap per person. Neither may become a table

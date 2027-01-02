@@ -281,10 +281,11 @@ impl Policy {
 impl Rule {
     /// Whether the rule is about a name and not about addresses.
     fn by_name(&self) -> bool {
-        matches!(
-            self.target,
-            Target::Host(HostPattern::Under(_) | HostPattern::Exact(Host::Name(_)))
-        )
+        // Every pattern of names, whatever its kind: only an address is not one.
+        match &self.target {
+            Target::Host(HostPattern::Exact(Host::Ip(_))) | Target::Cidr(_) => false,
+            Target::Host(_) => true,
+        }
     }
 
     fn applies(&self, agent: &str, host: &Host, addr: IpAddr, port: u16) -> bool {
@@ -748,6 +749,59 @@ mod tests {
                 "all access must not reach {private}"
             );
         }
+    }
+
+    #[test]
+    fn a_rule_with_a_wildcard_inside_the_name_is_a_rule_for_names() {
+        let a = agent("a", false, vec![]);
+        let policy = Policy::new(
+            vec![],
+            vec![
+                rule(Action::Allow, "derp*.tailscale.com", Some(vec![443])),
+                rule(Action::Deny, "bad*.example.com", None),
+                rule(Action::Allow, "*.example.com", None),
+            ],
+        )
+        .unwrap();
+        let public = ip("93.184.216.34");
+        assert_eq!(
+            policy.decide(&a, &host("derp7.tailscale.com"), public, 443),
+            Decision::Passthrough(Reason::Rule(1))
+        );
+        assert!(policy.could_allow(&a, &host("derp7.tailscale.com"), 443));
+        for (name, port) in [
+            ("derp7.tailscale.com", 80),
+            ("login.tailscale.com", 443),
+            ("derp7.x.tailscale.com", 443),
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&a, &host(name), public, port),
+                    Decision::Deny(_)
+                ),
+                "{name}:{port}"
+            );
+            assert!(!policy.could_allow(&a, &host(name), port), "{name}:{port}");
+        }
+        // Like any rule for a name it holds at a private address, and never at
+        // this machine or on its link.
+        assert_eq!(
+            policy.decide(&a, &host("derp7.tailscale.com"), ip("192.168.1.5"), 443),
+            Decision::Passthrough(Reason::Rule(1))
+        );
+        for local in ["127.0.0.1", "169.254.169.254", "::1"] {
+            assert!(matches!(
+                policy.decide(&a, &host("derp7.tailscale.com"), ip(local), 443),
+                Decision::Deny(_)
+            ));
+        }
+        // A deny written that way beats an allow, before any name is looked up.
+        assert!(matches!(
+            policy.decide(&a, &host("bad1.example.com"), public, 443),
+            Decision::Deny(_)
+        ));
+        assert!(!policy.could_allow(&a, &host("bad1.example.com"), 443));
+        assert!(policy.could_allow(&a, &host("good.example.com"), 443));
     }
 
     #[test]

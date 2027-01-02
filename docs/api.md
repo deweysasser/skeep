@@ -97,6 +97,13 @@ shown its description.
 needs the CSRF token. `GET /auth/info` says whether OIDC is configured. `GET /ca.pem` is the CA certificate agents
 must trust.
 
+## The web UI
+
+Every screen has its own address, so a link opens it: `/agents`, `/agents/NAME`, `/secrets`, `/secrets/NAME`,
+`/rules`, `/rules/ID` (opens the rule for editing), `/activity`, `/users`, `/audit` and `/settings`. Each serves
+the same page, which asks the API for what it shows as whoever is signed in. Someone who is not signed in is
+taken to the screen they asked for once they are.
+
 ## Documentation
 
 Anyone who can reach the management port can read the documentation, with no token: `GET /llms.txt` is an index

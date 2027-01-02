@@ -730,6 +730,15 @@ async fn the_api_manages_agents_and_secrets_while_the_proxy_runs() {
         root.contains(r#"href="/llms.txt""#),
         "the page does not link the index"
     );
+    // Each screen of the UI has an address, and each address is the one page.
+    for page in ["agents", "agents/bot", "rules/3", "settings"] {
+        let got = http.get(format!("{base}/{page}")).send().await.unwrap();
+        assert_eq!(got.status(), 200, "{page}");
+        assert!(
+            got.text().await.unwrap().contains(r#"src="/app.js""#),
+            "{page}"
+        );
+    }
     let gone = http
         .get(format!("{base}/docs/../Cargo.toml"))
         .send()

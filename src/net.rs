@@ -106,31 +106,74 @@ pub fn parse_host_port(s: &str) -> Result<(Host, u16), String> {
     Ok((Host::parse(host)?, port))
 }
 
-/// Which hosts something applies to: one host, or every name under a domain.
+/// The most `*` one pattern may hold, which bounds the work of matching a name.
+const MAX_WILDCARDS: usize = 4;
+/// The most labels a pattern with `*` inside may have. Every pair of an agent's
+/// bindings is compared label by label each time the policy is built.
+const MAX_GLOB_LABELS: usize = 10;
+
+/// Which hosts something applies to: one host, every name under a domain, or the
+/// names that fit a pattern with `*` inside its labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostPattern {
     Exact(Host),
     /// `*.example.com`: stored as `.example.com`. Matches names at any depth below
     /// the domain, and not the domain itself.
     Under(String),
+    /// `derp*.example.com`: the labels as written, in lower case. A `*` stands for
+    /// any run of characters, none included, inside the one label it is in: it
+    /// never stands for a dot, so the name matched has as many labels as the
+    /// pattern. The last two labels hold no `*`.
+    Glob(Vec<String>),
 }
 
 impl HostPattern {
-    /// Parses `example.com`, an address, or `*.example.com`.
+    /// Parses `example.com`, an address, `*.example.com`, or a name with `*` inside
+    /// its labels such as `derp*.example.com`.
     ///
     /// # Errors
     ///
-    /// Returns a message for any other use of `*` or an invalid host.
+    /// Returns a message for an invalid host or a wildcard that is not allowed.
     pub fn parse(s: &str) -> Result<Self, String> {
-        if let Some(domain) = s.strip_prefix("*.") {
+        if let Some(domain) = s.strip_prefix("*.")
+            && !domain.contains('*')
+        {
             return Ok(Self::Under(format!(".{}", parse_name(domain)?)));
         }
-        if s.contains('*') {
+        if !s.contains('*') {
+            return Ok(Self::Exact(Host::parse(s)?));
+        }
+        if s.starts_with("*.") {
             return Err(format!(
-                "{s:?}: a wildcard is only allowed as a leading \"*.\""
+                "{s:?}: a leading \"*.\" means every name below, at any depth, and cannot be \
+                 combined with another wildcard"
             ));
         }
-        Ok(Self::Exact(Host::parse(s)?))
+        if s.matches('*').count() > MAX_WILDCARDS {
+            return Err(format!("{s:?} has more than {MAX_WILDCARDS} wildcards"));
+        }
+        // With each `*` read as a letter, it must be a host name.
+        let name = parse_name(&s.replace('*', "x"))?;
+        let labels: Vec<String> = s
+            .strip_suffix('.')
+            .unwrap_or(s)
+            .to_ascii_lowercase()
+            .split('.')
+            .map(str::to_string)
+            .collect();
+        // Whoever owns `example.com` answers for what is under it. A wildcard in
+        // the last two labels would be a pattern across owners.
+        if name.split('.').count() != labels.len()
+            || labels.len() < 3
+            || labels.len() > MAX_GLOB_LABELS
+            || labels.iter().rev().take(2).any(|l| l.contains('*'))
+        {
+            return Err(format!(
+                "{s:?}: a wildcard is allowed in any label but the last two, as in \
+                 \"api*.example.com\", in a name of at most {MAX_GLOB_LABELS} labels"
+            ));
+        }
+        Ok(Self::Glob(labels))
     }
 
     #[must_use]
@@ -138,21 +181,83 @@ impl HostPattern {
         match (self, host) {
             (Self::Exact(h), host) => h == host,
             (Self::Under(suffix), Host::Name(name)) => name.ends_with(suffix.as_str()),
-            (Self::Under(_), Host::Ip(_)) => false,
+            (Self::Glob(labels), Host::Name(name)) => {
+                name.split('.').count() == labels.len()
+                    && labels
+                        .iter()
+                        .zip(name.split('.'))
+                        .all(|(pattern, label)| label_matches(pattern, label))
+            }
+            (Self::Under(_) | Self::Glob(_), Host::Ip(_)) => false,
         }
     }
 
-    /// Whether some host matches both patterns.
+    /// Whether some host could match both patterns. Where a pattern with `*` inside
+    /// is involved this may say yes when there is none: it is asked in order to
+    /// refuse two bindings that could write the same header, and refusing one too
+    /// many is the safe mistake.
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Exact(a), Self::Exact(b)) => a == b,
-            (Self::Exact(h), p @ Self::Under(_)) | (p @ Self::Under(_), Self::Exact(h)) => {
-                p.matches(h)
-            }
+            (Self::Exact(h), p @ (Self::Under(_) | Self::Glob(_)))
+            | (p @ (Self::Under(_) | Self::Glob(_)), Self::Exact(h)) => p.matches(h),
             (Self::Under(a), Self::Under(b)) => a.ends_with(b.as_str()) || b.ends_with(a.as_str()),
+            (Self::Glob(labels), Self::Under(suffix))
+            | (Self::Under(suffix), Self::Glob(labels)) => {
+                // The labels the pattern ends with and the domain ends with, from
+                // the right: apart at one of them, no name fits both. A name must
+                // also be longer than the domain to be under it.
+                let domain: Vec<&str> = suffix.trim_start_matches('.').split('.').collect();
+                labels.len() > domain.len()
+                    && labels
+                        .iter()
+                        .rev()
+                        .zip(domain.iter().rev())
+                        .all(|(pattern, label)| label_matches(pattern, label))
+            }
+            (Self::Glob(a), Self::Glob(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| labels_may_meet(a, b))
+            }
         }
     }
+}
+
+/// Whether `label` fits `pattern`, where each `*` is any run of characters.
+fn label_matches(pattern: &str, label: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = label.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    // No `*` at all: the whole label.
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    // Each middle piece at its first place, which leaves the most for the rest.
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// Whether one label could fit both patterns. Yes unless what they begin with or
+/// what they end with rules it out.
+fn labels_may_meet(a: &str, b: &str) -> bool {
+    if !a.contains('*') {
+        return label_matches(b, a);
+    }
+    if !b.contains('*') {
+        return label_matches(a, b);
+    }
+    let head = |p: &str| p.split('*').next().unwrap_or_default().to_string();
+    let tail = |p: &str| p.rsplit('*').next().unwrap_or_default().to_string();
+    let (ha, hb, ta, tb) = (head(a), head(b), tail(a), tail(b));
+    (ha.starts_with(&hb) || hb.starts_with(&ha)) && (ta.ends_with(&tb) || tb.ends_with(&ta))
 }
 
 impl fmt::Display for HostPattern {
@@ -160,6 +265,7 @@ impl fmt::Display for HostPattern {
         match self {
             Self::Exact(host) => write!(f, "{host}"),
             Self::Under(suffix) => write!(f, "*{suffix}"),
+            Self::Glob(labels) => write!(f, "{}", labels.join(".")),
         }
     }
 }
@@ -469,6 +575,86 @@ mod tests {
         assert!(under.overlaps(&HostPattern::parse("*.b.example.com").unwrap()));
         assert!(!under.overlaps(&HostPattern::parse("*.example.org").unwrap()));
         assert!(!exact.overlaps(&HostPattern::parse("example.com").unwrap()));
+    }
+
+    #[test]
+    fn a_wildcard_inside_a_name_stays_inside_its_label() {
+        let h = |s| Host::parse(s).unwrap();
+        let p = |s| HostPattern::parse(s).unwrap();
+        for (pattern, name, fits) in [
+            ("derp*.tailscale.com", "derp1.tailscale.com", true),
+            ("derp*.tailscale.com", "derp.tailscale.com", true),
+            ("derp*.tailscale.com", "DERP12-nyc.Tailscale.com", true),
+            ("derp*.tailscale.com", "xderp1.tailscale.com", false),
+            ("derp*.tailscale.com", "derp1.evil.tailscale.com", false),
+            ("derp*.tailscale.com", "derp1.tailscale.com.evil.net", false),
+            ("derp*.tailscale.com", "tailscale.com", false),
+            ("derp*.tailscale.com", "derp1.tailscale.org", false),
+            (
+                "ubuntu-mirror-*.p*.canonical.com",
+                "ubuntu-mirror-2.ps6.canonical.com",
+                true,
+            ),
+            (
+                "ubuntu-mirror-*.p*.canonical.com",
+                "ubuntu-mirror-2.s6.canonical.com",
+                false,
+            ),
+            (
+                "ubuntu-mirror-*.p*.canonical.com",
+                "ubuntu-mirror-2.x.ps6.canonical.com",
+                false,
+            ),
+            ("a*b*c.example.com", "abc.example.com", true),
+            ("a*b*c.example.com", "a-b-b-c.example.com", true),
+            ("a*b*c.example.com", "ac.example.com", false),
+            ("a*b*c.example.com", "abcb.example.com", false),
+            ("a*a.example.com", "a.example.com", false),
+            ("a*a.example.com", "aa.example.com", true),
+            ("x.*.example.com", "x.y.example.com", true),
+            ("x.*.example.com", "x.y.z.example.com", false),
+            ("x.*.example.com", "x.example.com", false),
+        ] {
+            assert_eq!(p(pattern).matches(&h(name)), fits, "{pattern} {name}");
+        }
+        assert!(!p("derp*.tailscale.com").matches(&h("10.0.0.1")));
+        assert_eq!(p("Derp*.Tailscale.COM").to_string(), "derp*.tailscale.com");
+        assert!(p("x*.a.a.a.a.a.a.a.example.com").matches(&h("x1.a.a.a.a.a.a.a.example.com")));
+        for bad in [
+            "*.derp*.tailscale.com",
+            "derp.tail*.com",
+            "derp.tailscale.c*m",
+            "api.*",
+            "*.*",
+            "derp*.com",
+            "a*b*c*d*e*f.example.com",
+            "derp *.tailscale.com",
+            "derp*..tailscale.com",
+            "x*.a.a.a.a.a.a.a.a.example.com",
+            "-*.tailscale.com",
+            "1*.0.0.1",
+        ] {
+            assert!(HostPattern::parse(bad).is_err(), "{bad}");
+        }
+
+        // Two bindings that could meet on one name are found out, whichever kinds.
+        for (a, b, meet) in [
+            ("derp*.tailscale.com", "derp1.tailscale.com", true),
+            ("derp*.tailscale.com", "api.tailscale.com", false),
+            ("derp*.tailscale.com", "*.tailscale.com", true),
+            ("derp*.tailscale.com", "*.com", true),
+            ("derp*.tailscale.com", "*.derp1.tailscale.com", false),
+            ("derp*.tailscale.com", "*.example.com", false),
+            ("derp*.tailscale.com", "*x.tailscale.com", true),
+            ("derp*.tailscale.com", "api*.tailscale.com", false),
+            ("derp*.tailscale.com", "d*1.tailscale.com", true),
+            ("derp*.tailscale.com", "d*.x.tailscale.com", false),
+            ("a*.example.com", "*b.example.com", true),
+            ("a*z.example.com", "*y.example.com", false),
+        ] {
+            assert_eq!(p(a).overlaps(&p(b)), meet, "{a} {b}");
+            assert_eq!(p(b).overlaps(&p(a)), meet, "{b} {a}");
+        }
     }
 
     #[test]
