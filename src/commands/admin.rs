@@ -48,6 +48,19 @@ pub struct StatusArgs {
     pub api: ApiArgs,
 }
 
+/// Show or set the address agents are told to reach the proxy at.
+#[derive(Debug, Clone, Args)]
+pub struct ProxyAddressArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// `host` or `host:port`, as agents reach the proxy. With none, shows it.
+    #[arg(conflicts_with = "clear")]
+    pub address: Option<String>,
+    /// Go back to the address the proxy listens on.
+    #[arg(long)]
+    pub clear: bool,
+}
+
 /// Print a link that opens the web UI already signed in.
 #[derive(Debug, Clone, Args)]
 pub struct UiArgs {
@@ -419,17 +432,36 @@ fn rows(answer: &Value, row: impl Fn(&Value) -> Vec<String>) -> Vec<Vec<String>>
 }
 
 /// Prints a new agent's token and how to use it. This is where a token is meant to be shown.
-fn credentials(out: &mut dyn Write, c: &Value) -> std::io::Result<()> {
+fn credentials(out: &mut dyn Write, api: &ApiArgs, c: &Value) -> std::io::Result<()> {
     let (name, token, proxy) = (text(&c["name"]), text(&c["token"]), text(&c["proxy"]));
     let with_login = proxy.replacen("http://", &format!("http://{name}:{token}@"), 1);
+    let ca = format!("{}{}", api.api.trim_end_matches('/'), text(&c["ca"]));
     writeln!(out, "agent:  {name}")?;
     writeln!(out, "token:  {token}   (shown once, stored nowhere)")?;
     writeln!(out, "proxy:  {proxy}")?;
-    writeln!(out, "\ntry it:")?;
+    writeln!(out, "\ntry it, with a site this agent may reach:")?;
+    writeln!(out, "  curl --proxy '{with_login}' https://example.com/")?;
     writeln!(
         out,
-        "  curl --proxy '{with_login}' --cacert ca.pem https://example.com/"
-    )
+        "\nwhere skeep adds a secret it answers with its own certificate, so a program must trust\n\
+         skeep's CA as well as the usual ones. One file with both, then its use:"
+    )?;
+    writeln!(
+        out,
+        "  curl -fsS {ca} | cat /etc/ssl/certs/ca-certificates.crt - > skeep-ca-bundle.pem"
+    )?;
+    writeln!(
+        out,
+        "  HTTPS_PROXY='{with_login}' SSL_CERT_FILE=skeep-ca-bundle.pem <program>"
+    )?;
+    if proxy.contains("//0.0.0.0:") || proxy.contains("//[::]:") {
+        writeln!(
+            out,
+            "\nthat proxy address is where it listens, not a name to reach it by;\n\
+             set one with: skeep proxy-address HOST[:PORT]"
+        )?;
+    }
+    Ok(())
 }
 
 /// An owner as shown: a user's id, or `system`.
@@ -527,6 +559,28 @@ impl StatusArgs {
     }
 }
 
+impl ProxyAddressArgs {
+    async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
+        use reqwest::Method;
+        let set = if self.clear {
+            Some("")
+        } else {
+            self.address.as_deref()
+        };
+        let answer = match set {
+            Some(address) => {
+                let body = json!({ "proxy_address": address });
+                self.api.call(Method::PUT, "settings", Some(body)).await?
+            }
+            None => self.api.call(Method::GET, "settings", None).await?,
+        };
+        show(ctx, &self.api, &answer, |out, s| {
+            writeln!(out, "agents use:  {}", text(&s["proxy"]))?;
+            writeln!(out, "listens on:  {}", text(&s["listens"]))
+        })
+    }
+}
+
 impl AgentArgs {
     async fn go(&self, ctx: &Context) -> anyhow::Result<()> {
         use reqwest::Method;
@@ -556,7 +610,7 @@ impl AgentArgs {
                     body["access"] = json!("yes");
                 }
                 let answer = api.call(Method::POST, "agents", Some(body)).await?;
-                show(ctx, api, &answer, credentials)
+                show(ctx, api, &answer, |out, c| credentials(out, api, c))
             }
             AgentCommand::Set {
                 name,
@@ -586,7 +640,7 @@ impl AgentArgs {
             AgentCommand::Token { name } => {
                 let path = format!("{}/token", ApiArgs::named("agents", name)?);
                 let answer = api.call(Method::POST, &path, None).await?;
-                show(ctx, api, &answer, credentials)
+                show(ctx, api, &answer, |out, c| credentials(out, api, c))
             }
             AgentCommand::Owner { name, owner } => {
                 let path = format!("{}/owner", ApiArgs::named("agents", name)?);
@@ -1011,6 +1065,7 @@ macro_rules! runs {
 
 runs! {
     StatusArgs => "status",
+    ProxyAddressArgs => "proxy-address",
     UiArgs => "ui",
     AgentArgs => "agent",
     SecretArgs => "secret",

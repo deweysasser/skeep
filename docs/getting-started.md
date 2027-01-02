@@ -92,14 +92,25 @@ no command or API call gives it back.
 ```bash
 export HTTPS_PROXY=http://claude:<token>@127.0.0.1:3128
 export HTTP_PROXY=$HTTPS_PROXY
-export NODE_EXTRA_CA_CERTS=/path/to/ca.pem     # or curl --cacert, REQUESTS_CA_BUNDLE, SSL_CERT_FILE
+curl https://example.com/                      # a site passed through: works as it is, if the agent may reach it
+```
+
+Where skeep injects a secret it terminates TLS and answers with a certificate from its own CA (`ca.pem`, also
+served at `/ca.pem` by the management listener). A site that is passed through still presents its real
+certificate. So a program needs both skeep's CA and the system's, and most settings *replace* the trust store:
+`curl --cacert ca.pem` alone breaks every site that is passed through. Make one file with both and use that:
+
+```bash
+curl -fsS http://127.0.0.1:3129/ca.pem | cat /etc/ssl/certs/ca-certificates.crt - > skeep-ca-bundle.pem
+export SSL_CERT_FILE=$PWD/skeep-ca-bundle.pem  # also CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE
 curl https://api.github.com/user               # arrives with the Authorization header skeep adds
 ```
 
-The agent must trust skeep's CA (`ca.pem`, also served at `/ca.pem` by the management listener), because skeep
-terminates TLS for hosts it injects a secret into. A variable that replaces the trust store, such as
-`SSL_CERT_FILE`, must point at a bundle holding both skeep's CA and the system's: connections that are passed
-through present the site's real certificate.
+Node adds to its trust store instead: `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` is enough there. The system's bundle
+is `/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu and `/etc/pki/tls/certs/ca-bundle.crt` on Fedora.
+
+When agents reach the proxy by a name, tell skeep so that its instructions show it: `skeep proxy-address
+skeep.example.com:3128`, or the Settings page.
 
 Skeep controls only what is sent through it. Give the agent's network no other way out.
 

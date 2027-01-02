@@ -191,7 +191,9 @@ struct UpdateAgent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    default_access: bool,
+    default_access: Option<bool>,
+    /// `host` or `host:port`; empty goes back to the address the proxy listens on.
+    proxy_address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -771,7 +773,7 @@ impl Manage {
             ("POST", ["agents"]) => parse::<CreateAgent>(body).and_then(|input| {
                 let (token, policy) =
                     store.create_agent(who, &input.name, input.access, &input.secrets)?;
-                let mut reply = self.apply(policy, &self.credentials(&input.name, &token));
+                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
@@ -788,7 +790,7 @@ impl Manage {
             }),
             ("POST", ["agents", name, "token"]) => store
                 .rotate_agent_token(who, name)
-                .map(|(token, policy)| self.apply(policy, &self.credentials(name, &token))),
+                .map(|(token, policy)| self.apply(policy, &self.credentials(store, name, &token))),
             ("DELETE", ["agents", name]) => store
                 .delete_agent(who, name)
                 .map(|policy| self.apply(policy, &json!({}))),
@@ -844,13 +846,17 @@ impl Manage {
                 self.sign_out(&user);
                 Ok(self.apply(policy, &json!({})))
             }),
-            ("GET", ["settings"]) => store
-                .default_access()
-                .map(|on| ok(&json!({ "default_access": on })))
-                .map_err(Error::from),
+            ("GET", ["settings"]) => self.settings(store),
             ("PUT", ["settings"]) => parse::<Settings>(body).and_then(|input| {
-                let policy = store.set_default_access(who, input.default_access)?;
-                Ok(self.apply(policy, &json!({ "default_access": input.default_access })))
+                if let Some(address) = &input.proxy_address {
+                    let address = Some(address.trim()).filter(|a| !a.is_empty());
+                    store.set_proxy_address(who, address)?;
+                }
+                if let Some(on) = input.default_access {
+                    let policy = store.set_default_access(who, on)?;
+                    self.shared.set_policy(policy);
+                }
+                self.settings(store)
             }),
             ("GET", ["rules"]) => store.rules(who).map(|v| ok(&v)).map_err(Error::from),
             ("POST", ["rules"]) => parse::<RawRule>(body).and_then(|rule| {
@@ -921,10 +927,32 @@ impl Manage {
         ok(body)
     }
 
+    /// Where agents are told to reach the proxy: the address an administrator
+    /// set, else the one it listens on.
+    fn proxy_url(&self, store: &Store) -> anyhow::Result<String> {
+        let set = store.proxy_address()?;
+        Ok(match set.as_deref().map(crate::store::proxy_address) {
+            Some(Ok((host, port))) => {
+                format!("http://{host}:{}", port.unwrap_or(self.proxy.port()))
+            }
+            // One that no longer reads as an address is not shown to anyone.
+            Some(Err(_)) | None => format!("http://{}", self.proxy),
+        })
+    }
+
+    fn settings(&self, store: &Store) -> Result<Reply, Error> {
+        Ok(ok(&json!({
+            "default_access": store.default_access()?,
+            "proxy_address": store.proxy_address()?,
+            "proxy": self.proxy_url(store)?,
+            "listens": self.proxy.to_string(),
+        })))
+    }
+
     fn status(&self, store: &Store, who: &Who) -> Result<Reply, Error> {
         Ok(ok(&json!({
             "version": crate::VERSION,
-            "proxy": format!("http://{}", self.proxy),
+            "proxy": self.proxy_url(store)?,
             "ca": "/ca.pem",
             "agents": store.agents(who)?.len(),
             "secrets": store.secrets(who)?.len(),
@@ -950,11 +978,13 @@ impl Manage {
     }
 
     /// What a new agent needs. This is the one place an agent token is written out.
-    fn credentials(&self, name: &str, token: &Secret) -> Value {
+    fn credentials(&self, store: &Store, name: &str, token: &Secret) -> Value {
         json!({
             "name": name,
             "token": String::from_utf8_lossy(token.expose()),
-            "proxy": format!("http://{}", self.proxy),
+            "proxy": self
+                .proxy_url(store)
+                .unwrap_or_else(|_| format!("http://{}", self.proxy)),
             "ca": "/ca.pem",
         })
     }
