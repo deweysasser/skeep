@@ -97,7 +97,8 @@ Things that are easy to get wrong here:
 - What the policy says of a rule (`denied by rule N`, `rule N`) is the store's id (`Policy::numbered`), the one
   `rule rm` takes; in file mode it is the position.
 - A rule is changed in place (`put_rule`) only by someone who may delete the old rule and may make the new one:
-  both checks, `rule_to_change` and `may_make_rule`, and the owner is worked out again.
+  both checks, `rule_to_change` and `may_make_rule`, and the owner is worked out again as for a new rule.
+  A description is shown only with the whole rule (`Store::rules`).
 - A rule for users or groups is expanded to agents in `load_policy`. A rule left with no subject is dropped, never
   widened to every agent.
 - A `Cidr` matches an address as the destination it stands for (`contains`). Only a deny rule also matches the

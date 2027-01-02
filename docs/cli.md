@@ -81,7 +81,7 @@ the proxy listens on, which is no use to an agent when that is `0.0.0.0`.
 skeep rule list
 skeep rule add allow|deny TARGET [--port N]... [--agent NAME]... [--user ID]... [--group G]... [--description TEXT]
 skeep rule edit ID [--action allow|deny] [--target TARGET] [--port N]... [--agent NAME]... [--user ID]...
-                   [--group G]... [--description TEXT]
+                   [--group G]... [--description TEXT] [--every-agent]
 skeep rule rm ID
 skeep rule default [allow|deny]      # what an agent may reach when it does not say
 ```
@@ -90,7 +90,8 @@ skeep rule default [allow|deny]      # what an agent may reach when it does not 
 `--agent`, `--user` or `--group` the rule is for every agent.
 
 `rule edit` changes what is given and keeps the rest; the rule keeps its id. A list that is given replaces the one
-the rule has. `--any-port`, `--no-agents`, `--no-users`, `--no-groups` and `--no-description` take a part away.
+the rule has. `--any-port`, `--no-agents`, `--no-users`, `--no-groups` and `--no-description` take a part away. A rule left
+naming no agent, user or group would be a rule for every agent, so that is refused unless `--every-agent` is given.
 
 ### Users
 
