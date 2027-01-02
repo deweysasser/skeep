@@ -850,10 +850,7 @@ impl Manage {
                 .and_then(|input| {
                     let ((name, token), policy) =
                         store.provision(by, template, input.suffix.as_deref(), input.expires_in)?;
-                    // A clone whose time had passed may have had this name until
-                    // this very change. What that one did is not this one's.
-                    self.shared.replace(policy, |agent| agent == name);
-                    let mut reply = ok(&self.credentials(store, &name, &token));
+                    let mut reply = self.made(policy, &self.credentials(store, &name, &token));
                     *reply.status_mut() = StatusCode::CREATED;
                     Ok(reply)
                 }),
@@ -930,7 +927,7 @@ impl Manage {
             ("POST", ["agents"]) => parse::<CreateAgent>(body).and_then(|input| {
                 let (token, policy) =
                     store.create_agent(who, &input.name, input.access, &input.secrets)?;
-                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
+                let mut reply = self.made(policy, &self.credentials(store, &input.name, &token));
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
@@ -953,16 +950,13 @@ impl Manage {
                         input.suffix.as_deref(),
                         input.expires_in,
                     )?;
-                    // A clone whose time had passed may have had this name until
-                    // this very change. What that one did is not this one's.
-                    self.shared.replace(policy, |agent| agent == name);
-                    let mut reply = ok(&self.credentials(store, &name, &token));
+                    let mut reply = self.made(policy, &self.credentials(store, &name, &token));
                     *reply.status_mut() = StatusCode::CREATED;
                     Ok(reply)
                 }),
             ("POST", ["agents", from, "copy"]) => parse::<CopyAgent>(body).and_then(|input| {
                 let (token, policy) = store.copy_agent(who, from, &input.name)?;
-                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
+                let mut reply = self.made(policy, &self.credentials(store, &input.name, &token));
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
@@ -1184,6 +1178,15 @@ impl Manage {
             .take(limit)
             .collect();
         Ok(ok(&events))
+    }
+
+    /// As `apply`, for a change that made the agent `credentials` names. A clone
+    /// whose time had passed may have had that name until this very change, and
+    /// been someone else's. What that one did is not shown as this one's.
+    fn made(&self, policy: Policy, credentials: &Value) -> Reply {
+        let name = credentials["name"].as_str().unwrap_or_default();
+        self.shared.replace(policy, |agent| agent == name);
+        ok(credentials)
     }
 
     /// What a new agent needs. This is the one place an agent token is written out.
