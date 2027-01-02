@@ -532,6 +532,19 @@ async function agent(name) {
       : null,
     a.template ? null : el('button', {
       onclick: () => {
+        const name = prompt(`A copy of ${a.name} starts with ${a.name}'s secrets and network access, ` +
+          'and is changed on its own from then on. Its name:');
+        if (name && name.trim()) {
+          act(async () => {
+            const made = await api('POST', `agents/${a.name}/copy`, { name: name.trim() });
+            selected = made.name;
+            showCredentials(made);
+          });
+        }
+      },
+    }, 'Copy'),
+    a.template ? null : el('button', {
+      onclick: () => {
         const suffix = prompt(`A clone of ${a.name} has its own name and token, and ` +
           `${a.name}'s secrets and network access, whatever they come to be. ` +
           `It is named ${a.name}-SUFFIX. The suffix (leave empty for a random one):`);

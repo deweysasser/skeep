@@ -706,6 +706,103 @@ impl Store {
         })
     }
 
+    /// Makes a new agent that starts out set up as `from` is, and returns its
+    /// token: the same owner, the same answer about public addresses, the same
+    /// grants, and a place beside `from` in every rule that names it. Unlike a
+    /// clone it is an agent in its own right, and is changed apart from `from`
+    /// from then on.
+    ///
+    /// It is all of that or nothing. A user may copy an agent of their own only
+    /// when nothing about it was set by an administrator: a grant that stays, or
+    /// a rule that is not the user's, was given to that one agent, and a copy
+    /// would keep it after the original lost it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn copy_agent(
+        &mut self,
+        who: &Who,
+        from: &str,
+        name: &str,
+    ) -> Result<(Secret, Policy), Error> {
+        let detail = format!("of {from:?}");
+        self.change(who, "copy agent", name, &detail, |tx, _| {
+            own_agent(tx, who, from)?;
+            if let Some(template) = template_of(tx, from)? {
+                return Err(Error::Invalid(format!(
+                    "agent {from:?} is a clone of {template:?}; copy that"
+                )));
+            }
+            if exists(tx, "agent", name)? {
+                return Err(Error::Exists(format!("agent {name:?}")));
+            }
+            within_quota(tx, who, "agent")?;
+            let (access, owner): (i64, Option<String>) = tx.query_row(
+                "SELECT all_access, owner FROM agent WHERE name = ?1",
+                params![from],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if access_from(access) == Access::Yes {
+                may_define_rules(tx, who)?;
+            }
+            let by_admin = || {
+                Error::Forbidden(format!(
+                    "an administrator set up part of agent {from:?}; \
+                     ask an administrator to copy it"
+                ))
+            };
+            if !who.is_admin()
+                && tx
+                    .prepare("SELECT 1 FROM grant_ WHERE agent = ?1 AND by_admin = 1")?
+                    .exists(params![from])?
+            {
+                return Err(by_admin());
+            }
+            let token = generate_token()?;
+            tx.execute(
+                "INSERT INTO agent (name, token_sha256, all_access, created, owner) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, TokenHash::of(&token).to_hex(), access, now(), owner],
+            )?;
+            // The grants as they are. Those that do not stay are the owner's, who
+            // is the same and holds them; those that stay only an administrator
+            // gets this far with.
+            tx.execute(
+                "INSERT INTO grant_ (agent, secret, access, by_admin) \
+                 SELECT ?2, secret, access, by_admin FROM grant_ WHERE agent = ?1",
+                params![from, name],
+            )?;
+            let rules: Vec<(i64, String, Option<String>)> = tx
+                .prepare("SELECT id, spec, owner FROM rule ORDER BY id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            for (id, spec, rule_owner) in rules {
+                let mut rule: RawRule = serde_json::from_str(&spec)
+                    .map_err(|_| Error::Internal(anyhow!("rule {id} in the store is not valid")))?;
+                let Some(agents) = rule.agents.as_mut() else {
+                    continue;
+                };
+                if !agents.iter().any(|a| a == from) {
+                    continue;
+                }
+                // A deny rule left behind would let the copy go where the
+                // original may not, so a rule is never skipped: it is joined, or
+                // the copy is not made.
+                if !who.owns(rule_owner.as_deref()) {
+                    return Err(by_admin());
+                }
+                agents.push(name.to_string());
+                may_make_rule(tx, who, &rule)?;
+                tx.execute(
+                    "UPDATE rule SET spec = ?1 WHERE id = ?2",
+                    params![to_json(&rule)?, id],
+                )?;
+            }
+            Ok(token)
+        })
+    }
+
     /// Makes a clone of `from` and returns its name and its token. A clone is an
     /// agent with a name and a token of its own and nothing else of its own: its
     /// owner, its answer about public addresses and its grants are its template's,
@@ -3759,6 +3856,112 @@ mod tests {
         assert!(policy.agent("ann-bot").is_none() && policy.agent("ann-bot-two").is_none());
         assert!(policy.agent("sys-bot-two").is_some());
         assert!(store.agents(&ann).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_starts_as_its_original_and_is_separate_after() {
+        let (dir, mut store, ann, bob) = peopled("copy");
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let host = crate::net::Host::parse("nas.lan").unwrap();
+        let reaches = |policy: &Policy, bot: &str| {
+            let agent = policy.agent(bot).unwrap();
+            !matches!(
+                policy.decide(&agent, &host, lan, 443),
+                crate::policy::Decision::Deny(_)
+            )
+        };
+        let rule = |action, agents: &[&str]| RawRule {
+            description: None,
+            action,
+            host: None,
+            cidr: Some("10.0.0.5/32".into()),
+            ports: None,
+            agents: Some(agents.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
+        };
+        let granted = |store: &Store, who: &Who, bot: &str| -> Vec<String> {
+            let all = store.agents(who).unwrap();
+            all.into_iter().find(|a| a.name == bot).unwrap().secrets
+        };
+
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store
+            .update_agent(
+                &ann,
+                "ann-bot",
+                Some(Access::Yes),
+                Some(&["ann-key:GET".into()]),
+            )
+            .unwrap();
+        let (id, _) = store
+            .add_rule(&ann, &rule(RawAction::Allow, &["ann-bot"]))
+            .unwrap();
+        let (token, policy) = store.copy_agent(&ann, "ann-bot", "ann-two").unwrap();
+        let new = policy.agent("ann-two").unwrap();
+        assert!(new.all_access && reaches(&policy, "ann-two") && new.token.matches(&token));
+        assert!(!policy.agent("ann-bot").unwrap().token.matches(&token));
+        assert_eq!(granted(&store, &ann, "ann-two"), ["ann-key:GET"]);
+        let agents = store.agents(&ann).unwrap();
+        let two = agents.iter().find(|a| a.name == "ann-two").unwrap();
+        assert!(two.owner.as_deref() == Some("ann") && two.template.is_none());
+        // The rule is still the one rule, still hers, and names both.
+        let rules = store.rules(&ann).unwrap();
+        assert!(rules.len() == 1 && rules[0].mine && rules[0].id == id);
+        assert_eq!(
+            rules[0].rule.agents.as_deref().unwrap(),
+            ["ann-bot", "ann-two"]
+        );
+        // They are separate afterwards, each way.
+        let policy = store
+            .update_agent(&ann, "ann-two", Some(Access::No), Some(&[]))
+            .unwrap();
+        assert!(policy.agent("ann-bot").unwrap().all_access);
+        assert_eq!(granted(&store, &ann, "ann-bot"), ["ann-key:GET"]);
+        let policy = store.delete_agent(&ann, "ann-bot").unwrap();
+        assert!(policy.agent("ann-two").is_some() && reaches(&policy, "ann-two"));
+        store.copy_agent(&ann, "ann-two", "ann-bot").unwrap();
+
+        // Not someone else's agent, not a clone, not onto a name that is taken,
+        // not of an agent that is not there.
+        store.clone_agent(&ann, "ann-bot", Some("c"), None).unwrap();
+        for (who, from, name) in [
+            (&bob, "ann-bot", "bob-two"),
+            (&ann, "ann-bot-c", "ann-three"),
+            (&ann, "ann-bot", "ann-two"),
+            (&ann, "ann-bot", "bob-bot"),
+            (&ann, "nobody", "ann-three"),
+            (&ann, "ann-bot", "bad name"),
+        ] {
+            assert!(store.copy_agent(who, from, name).is_err(), "{from} {name}");
+        }
+        assert_eq!(store.agents(&ann).unwrap().len(), 3);
+
+        // What an administrator set up for one agent is not its owner's to copy:
+        // a rule that denies it least of all.
+        let (deny, _) = store
+            .add_rule(&sys(), &rule(RawAction::Deny, &["ann-bot"]))
+            .unwrap();
+        assert!(matches!(
+            store.copy_agent(&ann, "ann-bot", "ann-three"),
+            Err(Error::Forbidden(_))
+        ));
+        // An administrator copies it, and the copy is denied as the original is.
+        let (_, policy) = store.copy_agent(&sys(), "ann-bot", "ann-three").unwrap();
+        assert!(!reaches(&policy, "ann-bot") && !reaches(&policy, "ann-three"));
+        store.delete_rule(&sys(), deny).unwrap();
+        store.delete_agent(&sys(), "ann-three").unwrap();
+        // Nor is a grant that stays.
+        store
+            .update_agent(&sys(), "ann-bot", None, Some(&["sys-key!".into()]))
+            .unwrap();
+        assert!(matches!(
+            store.copy_agent(&ann, "ann-bot", "ann-three"),
+            Err(Error::Forbidden(_))
+        ));
+        store.copy_agent(&sys(), "ann-bot", "ann-three").unwrap();
+        assert_eq!(granted(&store, &sys(), "ann-three"), ["sys-key!"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

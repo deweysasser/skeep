@@ -66,6 +66,8 @@ asked for, and the same server may be reachable by another name or by its addres
   theirs to choose, so it decides nothing and no administrator is named by it. A name of anything but letters, digits, spaces
   and `. _ - '` is not kept.
 - An agent, a secret or a rule belongs to the user who made it. A user sees and changes only their own.
+- A **copy** is a new agent that starts out set up as another is: the same owner, grants and answer about public
+  sites, and a place in every rule that names the other. From then on it is its own agent and is changed apart.
 - A **clone** is an agent made from another, its **template**. It has its own name and token, so what it does is
   logged under its own name. Its owner, its grants and its answer about public sites are the template's, and a
   rule that names the template is a rule for the clone. None of that is copied: change the template and every

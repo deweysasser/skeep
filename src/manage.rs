@@ -207,6 +207,13 @@ struct CreateAgent {
     secrets: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyAgent {
+    /// The name of the new agent.
+    name: String,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct CloneAgent {
@@ -953,6 +960,12 @@ impl Manage {
                     *reply.status_mut() = StatusCode::CREATED;
                     Ok(reply)
                 }),
+            ("POST", ["agents", from, "copy"]) => parse::<CopyAgent>(body).and_then(|input| {
+                let (token, policy) = store.copy_agent(who, from, &input.name)?;
+                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
+                *reply.status_mut() = StatusCode::CREATED;
+                Ok(reply)
+            }),
             (_, ["provisioners", ..]) => self.provisioners(store, who, method, &parts, body),
             ("POST", ["agents", name, "token"]) => store
                 .rotate_agent_token(who, name)
