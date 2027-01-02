@@ -64,6 +64,17 @@ A `GRANT` is `NAME` (every method), `NAME:read`, `NAME:write`, `NAME:GET,POST` o
 (`NAME!`, `NAME:read!`) makes a grant that stays whatever the agent's owner holds; only an administrator may.
 `--secret` on `set` replaces the whole set of grants.
 
+### Settings
+
+```bash
+skeep proxy-address                  # what agents are told, and where the proxy listens
+skeep proxy-address HOST[:PORT]      # the name agents reach the proxy by
+skeep proxy-address --clear
+```
+
+The address is only what a new agent's instructions, `status` and the UI show. Without one they show the address
+the proxy listens on, which is no use to an agent when that is `0.0.0.0`.
+
 ### Rules
 
 ```bash
@@ -79,7 +90,7 @@ skeep rule default [allow|deny]      # what an agent may reach when it does not 
 ### Users
 
 ```bash
-skeep user list                      # ids, names, standing, groups
+skeep user list                      # ids, verified addresses, names, standing, groups
 skeep user admit ID
 skeep user shut-out ID
 skeep user network ID yes|no         # may they define network access for their own agents

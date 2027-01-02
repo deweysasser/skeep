@@ -54,12 +54,29 @@ pub struct Settings {
     pub scopes: Vec<String>,
 }
 
+/// What the provider calls the person, for showing: a username, else a full
+/// name. Only one made of letters, digits, spaces and `. _ - '` is kept. That
+/// leaves out what is not seen or turns text around, and what would let a name
+/// read as an address or as the identifier it is shown beside.
+fn shown_name(claims: &Value) -> Option<String> {
+    let plain = |c: char| c.is_alphanumeric() || " ._-'".contains(c);
+    ["preferred_username", "name"]
+        .iter()
+        .filter_map(|claim| claims[*claim].as_str())
+        .map(str::trim)
+        .find(|n| !n.is_empty() && n.len() <= 64 && n.chars().all(plain))
+        .map(str::to_string)
+}
+
 /// Who the provider says has signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub subject: String,
     /// Only an address the provider says it has verified.
     pub email: Option<String>,
+    /// What the provider calls them: a username, else a full name. Nobody has
+    /// vouched for it, so it is shown and decides nothing.
+    pub name: Option<String>,
     pub groups: Vec<String>,
     /// Whether the token said anything about groups. One that does not is not one
     /// that says there are none.
@@ -67,7 +84,9 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The name used for this person in the audit log and the UI.
+    /// What identifies this person beside the subject: a verified address, else
+    /// the subject. It is matched against the administrators, so it is never a
+    /// name the person chose.
     #[must_use]
     pub fn label(&self) -> &str {
         self.email.as_deref().unwrap_or(&self.subject)
@@ -637,6 +656,7 @@ pub fn verify(
         .as_str()
         .filter(|_| claims["email_verified"].as_bool() == Some(true))
         .filter(|e| !e.is_empty() && e.len() <= 255 && !e.chars().any(char::is_control));
+    let name = shown_name(&claims);
     // All of the groups or no sign-in. Rules are written about groups, and one
     // left out here would be a deny rule that does not apply.
     // A provider that has too many groups for the token says so and leaves them
@@ -660,6 +680,7 @@ pub fn verify(
     Ok(Identity {
         subject: subject.to_string(),
         email: email.map(str::to_string),
+        name,
         groups,
         groups_claimed: !claims["groups"].is_null(),
     })
@@ -782,6 +803,53 @@ mod tests {
         assert_eq!(who.email.as_deref(), Some("a@example.com"));
         assert_eq!(who.groups, ["staff", "skeep-admins"]);
         assert_eq!(who.label(), "a@example.com");
+        assert_eq!(who.name, None);
+    }
+
+    #[test]
+    fn a_name_is_for_showing_and_is_not_who_they_are() {
+        let signer = Signer::new("k1");
+        let named = |username: Value, full: Value| {
+            let mut c = claims();
+            c["email_verified"] = json!(false);
+            c["preferred_username"] = username;
+            c["name"] = full;
+            check(&signer.token(&c), &keys(&signer)).unwrap()
+        };
+        let who = named(json!("dewey"), json!("Dewey S"));
+        assert_eq!(who.name.as_deref(), Some("dewey"));
+        // It is not what they are matched by: that is still the subject.
+        assert_eq!(who.label(), "u-1");
+        assert_eq!(
+            named(Value::Null, json!(" Dewey S ")).name.as_deref(),
+            Some("Dewey S")
+        );
+        // A name that could not be shown safely is passed over, not a reason to refuse.
+        assert_eq!(
+            named(json!("a\u{1b}[2J"), json!("Dewey S")).name.as_deref(),
+            Some("Dewey S")
+        );
+        assert_eq!(named(json!(""), json!(7)).name, None);
+        // Nor one with characters that are not seen, or that turn the text around.
+        // Nor one that reads as an address or as the identifier it stands beside.
+        for sly in [
+            "ann\u{202e}bob",
+            "a\u{200b}nn",
+            "\u{2066}ann\u{2069}",
+            "a\u{ad}nn",
+            "ann\u{fe0f}",
+            "a\u{2028}nn",
+            "root@example.com",
+            "ann (u-2)",
+            "ann\" called \"bob",
+        ] {
+            assert_eq!(named(json!(sly), Value::Null).name, None, "{sly:?}");
+        }
+        assert_eq!(named(json!("x".repeat(65)), Value::Null).name, None);
+        assert_eq!(
+            named(json!("Zoë O'Neil-2"), Value::Null).name.as_deref(),
+            Some("Zoë O'Neil-2")
+        );
     }
 
     #[test]
@@ -916,6 +984,7 @@ mod tests {
         };
         let who = |email: Option<&str>| Identity {
             subject: "u-1".into(),
+            name: None,
             email: email.map(str::to_string),
             groups: vec!["staff".into()],
             groups_claimed: true,
@@ -926,9 +995,14 @@ mod tests {
         assert!(oidc(&[], Some("staff")).is_admin(&who(None)));
         assert!(!oidc(&[], Some("skeep-admins")).is_admin(&who(None)));
         assert!(!oidc(&[], None).is_admin(&who(Some("a@example.com"))));
+        // A chosen name that is an administrator's address makes nobody one.
+        let mut called = who(None);
+        called.name = Some("a@example.com".into());
+        assert!(!oidc(&["a@example.com"], None).is_admin(&called));
         // A subject that looks like an administrator's address is not that address.
         let posing = Identity {
             subject: "a@example.com".into(),
+            name: None,
             email: None,
             groups: Vec::new(),
             groups_claimed: true,

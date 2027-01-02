@@ -56,7 +56,7 @@ Then, as the agent:
 
 ```bash
 export HTTPS_PROXY=http://claude:<token>@127.0.0.1:3128
-export NODE_EXTRA_CA_CERTS=/path/to/ca.pem
+export CURL_CA_BUNDLE=/path/to/ca.pem   # skeep's CA; for other programs see docs/getting-started.md
 curl https://api.github.com/user       # arrives with the Authorization header skeep adds
 curl -X DELETE https://api.github.com/user/repos/x   # sent without it: the grant is read-only
 curl https://example.org/              # refused, unless a rule or "public sites" allows it

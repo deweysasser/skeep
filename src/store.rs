@@ -219,6 +219,9 @@ pub struct UserView {
     pub id: String,
     /// Their email address when the provider vouches for it, else the subject.
     pub label: String,
+    /// What the provider calls them, if it says: shown in place of the label, and
+    /// never what they are known by.
+    pub name: Option<String>,
     /// Whether an administrator has let them in.
     pub admitted: bool,
     /// Whether they may define network rules for their own agents.
@@ -324,6 +327,7 @@ impl Store {
             ("secret", "shared", "INTEGER NOT NULL DEFAULT 0"),
             ("rule", "owner", OWNER),
             ("user_", "admin", "INTEGER NOT NULL DEFAULT 0"),
+            ("user_", "name", "TEXT"),
         ] {
             let has = db
                 .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
@@ -651,6 +655,49 @@ impl Store {
     /// Fails when the database cannot be read.
     pub fn default_access(&self) -> anyhow::Result<bool> {
         default_access(&self.db)
+    }
+
+    /// The address agents are told to reach the proxy at, when one has been set.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read.
+    pub fn proxy_address(&self) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT value FROM setting WHERE key = ?1",
+                params![PROXY_ADDRESS],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets the address agents are told to reach the proxy at: `host` or
+    /// `host:port`. `None` goes back to the address the proxy listens on. It
+    /// changes what people are shown and nothing the proxy does.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    pub fn set_proxy_address(&mut self, who: &Who, address: Option<&str>) -> Result<(), Error> {
+        who.admin_only("set the proxy's address")?;
+        if let Some(address) = address {
+            proxy_address(address).map_err(Error::Invalid)?;
+        }
+        let detail = address.unwrap_or("the address it listens on");
+        self.change(who, "set proxy address", "", detail, |tx, _| {
+            match address {
+                Some(address) => tx.execute(
+                    "INSERT INTO setting (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![PROXY_ADDRESS, address],
+                )?,
+                None => tx.execute("DELETE FROM setting WHERE key = ?1", params![PROXY_ADDRESS])?,
+            };
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Sets the default that agents follow unless they say otherwise.
@@ -1159,6 +1206,23 @@ impl Store {
         admin: bool,
         groups: &[String],
     ) -> anyhow::Result<(UserView, Policy)> {
+        self.sign_in_as(id, label, None, admin, groups)
+    }
+
+    /// [`Store::sign_in`], with what the provider calls the person. The name is
+    /// for showing and is as the last sign-in gave it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::sign_in`].
+    pub fn sign_in_as(
+        &mut self,
+        id: &str,
+        label: &str,
+        name: Option<&str>,
+        admin: bool,
+        groups: &[String],
+    ) -> anyhow::Result<(UserView, Policy)> {
         let tx = self.db.transaction()?;
         if !user_exists(&tx, id).map_err(internal)? {
             let waiting: i64 =
@@ -1194,9 +1258,9 @@ impl Store {
                 r.get(0)
             })?;
         tx.execute(
-            "UPDATE user_ SET label = ?2, seen = ?3, admitted = admitted OR ?4, admin = ?4 \
-             WHERE id = ?1",
-            params![id, label, now(), admin],
+            "UPDATE user_ SET label = ?2, seen = ?3, admitted = admitted OR ?4, admin = ?4, \
+             name = ?5 WHERE id = ?1",
+            params![id, label, now(), admin, name],
         )?;
         if was_admin && !admin {
             demote(&tx, id).map_err(internal)?;
@@ -1281,14 +1345,15 @@ impl Store {
         let mut query = self.db.prepare(
             "SELECT id, label, admitted, rules, created, seen, \
                  (SELECT count(*) FROM agent WHERE owner = user_.id), \
-                 (SELECT count(*) FROM secret WHERE owner = user_.id), admin \
-             FROM user_ ORDER BY label, id",
+                 (SELECT count(*) FROM secret WHERE owner = user_.id), admin, name \
+             FROM user_ ORDER BY coalesce(name, label), id",
         )?;
         let rows = query
             .query_map([], |r| {
                 Ok(UserView {
                     id: r.get(0)?,
                     label: r.get(1)?,
+                    name: r.get(9)?,
                     admitted: r.get(2)?,
                     rules: r.get(3)?,
                     admin: r.get(8)?,
@@ -1536,6 +1601,49 @@ fn access_from(code: i64) -> Access {
 }
 
 const DEFAULT_ACCESS: &str = "default_access";
+const PROXY_ADDRESS: &str = "proxy_address";
+
+/// Reads `host` or `host:port` (`[address]:port` for IPv6) as the host and the
+/// port, if one is given.
+///
+/// # Errors
+///
+/// Says what is wrong with it. It ends up inside a URL that people paste into a
+/// shell, so it is a host name or an address and a port, and nothing else.
+pub fn proxy_address(text: &str) -> Result<(String, Option<u16>), String> {
+    let wrong = || "the address is a host name or an address, then optionally :port".to_string();
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or_else(wrong)?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if after.is_empty() => None,
+            None => return Err(wrong()),
+        };
+        if !host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_ipv6()) {
+            return Err(wrong());
+        }
+        (format!("[{host}]"), port)
+    } else {
+        let (host, port) = match text.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (text, None),
+        };
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+        if host.len() > 253 || !host.chars().all(plain) || crate::net::Host::parse(host).is_err() {
+            return Err(wrong());
+        }
+        (host.to_string(), port)
+    };
+    let port = port
+        .map(|p| {
+            p.parse::<u16>()
+                .ok()
+                .filter(|n| *n != 0 && p.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(wrong)
+        })
+        .transpose()?;
+    Ok((host, port))
+}
 
 fn default_access(db: &Connection) -> anyhow::Result<bool> {
     let value: Option<String> = db
@@ -2931,6 +3039,76 @@ mod tests {
             .unwrap();
         assert!(policy.agent("bob-bot").unwrap().secrets.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_is_as_the_last_sign_in_gave_it_and_is_not_the_label() {
+        let dir = temp("user-name");
+        let mut store = Store::open(&dir).unwrap();
+        let (user, _) = store
+            .sign_in_as("u-1", "u-1", Some("dewey"), false, &[])
+            .unwrap();
+        assert_eq!(user.name.as_deref(), Some("dewey"));
+        assert_eq!((user.id.as_str(), user.label.as_str()), ("u-1", "u-1"));
+        // A store from before names were kept, and a provider that stops saying.
+        let (user, _) = store.sign_in("u-1", "u-1", false, &[]).unwrap();
+        assert_eq!(user.name, None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_proxys_address_is_a_host_and_a_port_and_an_administrators_to_set() {
+        for (text, host, port) in [
+            ("skeep.internal", "skeep.internal", None),
+            ("skeep.internal:3128", "skeep.internal", Some(3128)),
+            ("10.0.0.7:8080", "10.0.0.7", Some(8080)),
+            ("[fd00::7]:3128", "[fd00::7]", Some(3128)),
+            ("[fd00::7]", "[fd00::7]", None),
+        ] {
+            assert_eq!(proxy_address(text), Ok((host.to_string(), port)), "{text}");
+        }
+        for bad in [
+            "",
+            "http://skeep.internal",
+            "skeep.internal:0",
+            "skeep.internal:99999",
+            "skeep.internal:+80",
+            "skeep.internal/x",
+            "a b",
+            "x';rm -rf ~;'",
+            "user@host",
+            "$(id).example",
+            "fd00::7",
+            "[skeep.internal]:1",
+            "[fd00::7]x",
+            "host:",
+        ] {
+            assert!(proxy_address(bad).is_err(), "{bad:?}");
+        }
+
+        let (dir, mut store, ann, _bob) = peopled("proxy-address");
+        assert_eq!(store.proxy_address().unwrap(), None);
+        assert!(matches!(
+            store.set_proxy_address(&ann, Some("evil.example")),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.set_proxy_address(&sys(), Some("a b")),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(store.proxy_address().unwrap(), None);
+        store
+            .set_proxy_address(&sys(), Some("skeep.internal:3128"))
+            .unwrap();
+        assert_eq!(
+            store.proxy_address().unwrap().as_deref(),
+            Some("skeep.internal:3128")
+        );
+        store.set_proxy_address(&sys(), None).unwrap();
+        assert_eq!(store.proxy_address().unwrap(), None);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

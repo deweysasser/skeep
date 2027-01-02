@@ -3,7 +3,8 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::admin::{
-    AgentArgs, AuditArgs, LogArgs, RuleArgs, SecretArgs, StatusArgs, UiArgs, UserArgs,
+    AgentArgs, AuditArgs, LogArgs, ProxyAddressArgs, RuleArgs, SecretArgs, StatusArgs, UiArgs,
+    UserArgs,
 };
 use crate::commands::check::CheckArgs;
 use crate::commands::serve::ServeArgs;
@@ -47,6 +48,8 @@ pub enum Command {
     Token(TokenArgs),
     /// Show what the running proxy is and holds.
     Status(StatusArgs),
+    /// Show or set the address agents are told to reach the proxy at.
+    ProxyAddress(ProxyAddressArgs),
     /// Print a link that opens the web UI already signed in.
     Ui(UiArgs),
     /// Manage agents through the API.
@@ -72,6 +75,7 @@ impl Cli {
             Some(Command::Check(args)) => args,
             Some(Command::Token(args)) => args,
             Some(Command::Status(args)) => args,
+            Some(Command::ProxyAddress(args)) => args,
             Some(Command::Ui(args)) => args,
             Some(Command::Agent(args)) => args,
             Some(Command::Secret(args)) => args,

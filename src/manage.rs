@@ -129,19 +129,27 @@ struct Session {
 struct Person {
     /// The id of their user record.
     id: String,
+    /// Their verified address, else the id.
     label: String,
+    /// What the provider calls them, which they may have chosen.
+    name: Option<String>,
     /// Whether the configuration names them an administrator.
     admin: bool,
 }
 
 impl Person {
     fn who(&self) -> Who {
-        // The label is what the provider calls them and can change or be shared;
-        // the id is who they are.
+        // The id is who they are, and the label what the provider vouches for.
+        // The name is theirs to choose: it is set apart, so that it cannot be
+        // read as either.
+        let called = self
+            .name
+            .as_ref()
+            .map_or_else(String::new, |name| format!(" called {name:?}"));
         let actor = if self.label == self.id {
-            format!("user:{}", self.id)
+            format!("user:{}{called}", self.id)
         } else {
-            format!("user:{} ({})", self.label, self.id)
+            format!("user:{} ({}){called}", self.label, self.id)
         };
         Who::user(actor, self.id.as_str(), self.admin)
     }
@@ -183,7 +191,9 @@ struct UpdateAgent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    default_access: bool,
+    default_access: Option<bool>,
+    /// `host` or `host:port`; empty goes back to the address the proxy listens on.
+    proxy_address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -467,6 +477,8 @@ impl Manage {
             Err(why) => return refused(StatusCode::FORBIDDEN, &why),
         };
         let admin = oidc.is_admin(&who);
+        // What they are called where they are shown and in the audit log, which
+        // also gives the id.
         let label = who.label().to_string();
         // A token that says nothing of groups is not one that says there are none.
         // Where groups decide anything, it is not enough to sign in with.
@@ -497,6 +509,7 @@ impl Manage {
         let person = Person {
             id: who.subject.clone(),
             label,
+            name: who.name.clone(),
             admin,
         };
         let actor = person.who().actor;
@@ -531,9 +544,10 @@ impl Manage {
         groups_expected: bool,
     ) -> Result<crate::store::UserView, (StatusCode, &'static str)> {
         let manage = self.clone();
-        let (id, label, groups, claimed) = (
+        let (id, label, name, groups, claimed) = (
             who.subject.clone(),
             who.label().to_string(),
+            who.name.clone(),
             who.groups.clone(),
             who.groups_claimed,
         );
@@ -553,7 +567,7 @@ impl Manage {
                 return anyhow::Ok(None);
             }
             let before = store.user(&id)?;
-            let (user, policy) = store.sign_in(&id, &label, admin, &groups)?;
+            let (user, policy) = store.sign_in_as(&id, &label, name.as_deref(), admin, &groups)?;
             // Their groups may have changed what their agents hold. When nothing
             // about them changed, the policy is as it was: replacing it would close
             // every agent's WebSocket that carries a secret, at anyone's sign-in.
@@ -682,7 +696,7 @@ impl Manage {
                     "actor": caller.who.actor,
                     "via": "oidc",
                     "csrf": csrf,
-                    "user": { "id": person.id, "label": person.label },
+                    "user": { "id": person.id, "label": person.label, "name": person.name },
                     "admin": person.admin,
                     "rules": rules,
                 }));
@@ -759,7 +773,7 @@ impl Manage {
             ("POST", ["agents"]) => parse::<CreateAgent>(body).and_then(|input| {
                 let (token, policy) =
                     store.create_agent(who, &input.name, input.access, &input.secrets)?;
-                let mut reply = self.apply(policy, &self.credentials(&input.name, &token));
+                let mut reply = self.apply(policy, &self.credentials(store, &input.name, &token));
                 *reply.status_mut() = StatusCode::CREATED;
                 Ok(reply)
             }),
@@ -776,7 +790,7 @@ impl Manage {
             }),
             ("POST", ["agents", name, "token"]) => store
                 .rotate_agent_token(who, name)
-                .map(|(token, policy)| self.apply(policy, &self.credentials(name, &token))),
+                .map(|(token, policy)| self.apply(policy, &self.credentials(store, name, &token))),
             ("DELETE", ["agents", name]) => store
                 .delete_agent(who, name)
                 .map(|policy| self.apply(policy, &json!({}))),
@@ -832,13 +846,17 @@ impl Manage {
                 self.sign_out(&user);
                 Ok(self.apply(policy, &json!({})))
             }),
-            ("GET", ["settings"]) => store
-                .default_access()
-                .map(|on| ok(&json!({ "default_access": on })))
-                .map_err(Error::from),
+            ("GET", ["settings"]) => self.settings(store),
             ("PUT", ["settings"]) => parse::<Settings>(body).and_then(|input| {
-                let policy = store.set_default_access(who, input.default_access)?;
-                Ok(self.apply(policy, &json!({ "default_access": input.default_access })))
+                if let Some(address) = &input.proxy_address {
+                    let address = Some(address.trim()).filter(|a| !a.is_empty());
+                    store.set_proxy_address(who, address)?;
+                }
+                if let Some(on) = input.default_access {
+                    let policy = store.set_default_access(who, on)?;
+                    self.shared.set_policy(policy);
+                }
+                self.settings(store)
             }),
             ("GET", ["rules"]) => store.rules(who).map(|v| ok(&v)).map_err(Error::from),
             ("POST", ["rules"]) => parse::<RawRule>(body).and_then(|rule| {
@@ -909,10 +927,32 @@ impl Manage {
         ok(body)
     }
 
+    /// Where agents are told to reach the proxy: the address an administrator
+    /// set, else the one it listens on.
+    fn proxy_url(&self, store: &Store) -> anyhow::Result<String> {
+        let set = store.proxy_address()?;
+        Ok(match set.as_deref().map(crate::store::proxy_address) {
+            Some(Ok((host, port))) => {
+                format!("http://{host}:{}", port.unwrap_or(self.proxy.port()))
+            }
+            // One that no longer reads as an address is not shown to anyone.
+            Some(Err(_)) | None => format!("http://{}", self.proxy),
+        })
+    }
+
+    fn settings(&self, store: &Store) -> Result<Reply, Error> {
+        Ok(ok(&json!({
+            "default_access": store.default_access()?,
+            "proxy_address": store.proxy_address()?,
+            "proxy": self.proxy_url(store)?,
+            "listens": self.proxy.to_string(),
+        })))
+    }
+
     fn status(&self, store: &Store, who: &Who) -> Result<Reply, Error> {
         Ok(ok(&json!({
             "version": crate::VERSION,
-            "proxy": format!("http://{}", self.proxy),
+            "proxy": self.proxy_url(store)?,
             "ca": "/ca.pem",
             "agents": store.agents(who)?.len(),
             "secrets": store.secrets(who)?.len(),
@@ -938,11 +978,13 @@ impl Manage {
     }
 
     /// What a new agent needs. This is the one place an agent token is written out.
-    fn credentials(&self, name: &str, token: &Secret) -> Value {
+    fn credentials(&self, store: &Store, name: &str, token: &Secret) -> Value {
         json!({
             "name": name,
             "token": String::from_utf8_lossy(token.expose()),
-            "proxy": format!("http://{}", self.proxy),
+            "proxy": self
+                .proxy_url(store)
+                .unwrap_or_else(|_| format!("http://{}", self.proxy)),
             "ca": "/ca.pem",
         })
     }

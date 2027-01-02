@@ -42,8 +42,8 @@ curl -H "Authorization: Bearer $T" -X POST $A/agents -d '{"name":"claude","secre
 | `GET rules` | | each with its `id` and `owner` |
 | `POST rules` | a rule | its `id` |
 | `DELETE rules/{id}` | | |
-| `GET settings`, `PUT settings` | `default_access` | |
-| `GET users` | | administrators only |
+| `GET settings`, `PUT settings` | `default_access`, `proxy_address` | either or both; administrators only to change. `proxy_address` is `host` or `host:port` as agents reach the proxy, and empty clears it. The answer also has `proxy`, the URL agents are told, and `listens` |
+| `GET users` | | administrators only; `name` is what the provider calls them, for showing, and `label` their verified address or subject |
 | `PUT users/{id}` | `admitted`, `rules` | |
 | `DELETE users/{id}/groups` | | forgets their recorded groups |
 | `DELETE users/{id}` | | with their agents, secrets and rules |

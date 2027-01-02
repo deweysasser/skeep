@@ -105,23 +105,38 @@ async function start() {
   $('app').hidden = false;
   $('signout').hidden = false;
   $('signout').textContent = session ? 'Sign out' : 'Forget token';
-  $('who').textContent = (me.user ? me.user.label : 'API token') + (me.admin ? ' · administrator' : '');
+  $('who').textContent = (me.user ? me.user.name || me.user.label : 'API token') + (me.admin ? ' · administrator' : '');
   $('status').replaceChildren(
-    'proxy ', el('code', {}, status.proxy), ' · ',
+    'proxy ', el('code', { id: 'proxy-url' }, reachable(status.proxy)), ' · ',
     el('a', { href: status.ca, download: 'skeep-ca.pem' }, 'CA certificate'),
     ' · ', status.version);
   show(tab);
 }
 
-const views = { Agents: agents, Secrets: secrets, Rules: rules, Activity: activity, Users: users, Audit: audit };
-const adminOnly = ['Users', 'Audit'];
+const views = {
+  Agents: agents, Secrets: secrets, Rules: rules, Activity: activity, Users: users, Audit: audit, Settings: settings,
+};
+const adminOnly = ['Users', 'Audit', 'Settings'];
+
+// The proxy's address as someone can use it. Where no address has been set and the
+// proxy listens on every address, that is the name this page was reached by.
+function reachable(url) {
+  return url.replace(/\/\/(0\.0\.0\.0|\[::\])(?=:)/, '//' + location.hostname);
+}
+
+// What a user is called where something is given to them or decided about them.
+// The name is whatever they chose at the provider, and two people can choose the
+// same one, so it never stands without the address or id that is theirs alone.
+function called(u) {
+  return u.name ? `${u.name} (${u.label})` : u.label;
+}
 
 // Whose something is, in words.
 function ownerName(owner) {
   if (owner == null) return 'system';
   if (me.user && me.user.id === owner) return 'you';
   const person = people.find((u) => u.id === owner);
-  return person ? person.label : owner;
+  return person ? called(person) : owner;
 }
 
 // A choice of owner: the system or an admitted user. `onchange` gets the id, or null.
@@ -129,7 +144,7 @@ function ownerSelect(owner, onchange) {
   const option = (value, label) => el('option', { value, selected: value === (owner || '') }, label);
   return el('select', { onchange: (e) => onchange(e.target.value || null) },
     option('', 'system'),
-    people.filter((u) => u.admitted || u.id === owner).map((u) => option(u.id, u.label)));
+    people.filter((u) => u.admitted || u.id === owner).map((u) => option(u.id, called(u))));
 }
 
 async function show(name) {
@@ -181,15 +196,21 @@ function list(text) {
 
 // Shows a new agent token, once, with what is needed to use it.
 function showCredentials(c) {
-  const url = c.proxy.replace('http://', `http://${c.name}:${c.token}@`);
+  const url = reachable(c.proxy).replace('http://', `http://${c.name}:${c.token}@`);
+  const bundle = 'skeep-ca-bundle.pem';
   $('once').hidden = false;
   $('once').replaceChildren(
     el('strong', {}, `Token for ${c.name}. It is shown this once and not stored.`),
     el('pre', {}, c.token),
-    'Try it (after saving the CA certificate as skeep-ca.pem):',
-    el('pre', {}, `curl --proxy '${url}' --cacert skeep-ca.pem https://example.com/`),
-    'Or for a program:',
-    el('pre', {}, `HTTPS_PROXY='${url}' SSL_CERT_FILE=skeep-ca.pem <program>`),
+    'Try it, with a site this agent may reach:',
+    el('pre', {}, `curl --proxy '${url}' https://example.com/`),
+    'Where skeep adds a secret it answers with its own certificate, so a program must trust skeep\'s CA ' +
+    'as well as the usual ones. This makes one file with both:',
+    el('pre', {}, `curl -fsS ${location.origin}${c.ca} | cat /etc/ssl/certs/ca-certificates.crt - > ${bundle}`),
+    'Then, for curl and for a program:',
+    el('pre', {}, `curl --proxy '${url}' --cacert ${bundle} https://example.com/\n` +
+      `HTTPS_PROXY='${url}' SSL_CERT_FILE=${bundle} <program>`),
+    me.admin ? el('p', { class: 'muted' }, 'The proxy\'s address in these is set under Settings.') : null,
     el('button', { onclick: () => { $('once').hidden = true; $('once').replaceChildren(); } }, 'Done'));
 }
 
@@ -639,7 +660,7 @@ function sharing(s) {
       'Every user'),
     el('div', { class: 'checks' }, admitted.map((u) => el('label', {},
       el('input', { type: 'checkbox', checked: s.users.includes(u.id), onchange: (e) => toggle(u.id, e.target.checked) }),
-      u.label)), admitted.length ? null : el('span', { class: 'muted' }, 'No users yet.')),
+      called(u))), admitted.length ? null : el('span', { class: 'muted' }, 'No users yet.')),
     el('form', {
       class: 'inline',
       onsubmit: (e) => { e.preventDefault(); save({ groups: list(e.target.elements.groups.value) }); },
@@ -799,7 +820,7 @@ async function rules() {
     me.admin && people.some((u) => u.admitted)
       ? el('div', { class: 'wide' }, 'Every agent of: ', el('span', { class: 'checks' },
         people.filter((u) => u.admitted).map((u) => el('label', {},
-          el('input', { type: 'checkbox', name: 'user', value: u.id }), u.label))))
+          el('input', { type: 'checkbox', name: 'user', value: u.id }), called(u)))))
       : null,
     me.admin
       ? el('label', { class: 'wide' }, 'Every agent of these groups (optional)',
@@ -824,10 +845,12 @@ async function rules() {
 async function users() {
   const put = (u, change) => act(() => api('PUT', 'users/' + encodeURIComponent(u.id), change));
   const rows = people.map((u) => el('tr', {},
-    el('td', {}, u.label, u.label === u.id ? null : el('div', { class: 'muted mono' }, u.id)),
+    el('td', {}, u.name || u.label,
+      u.name && u.label !== u.id ? el('div', { class: 'muted' }, u.label) : null,
+      (u.name || u.label) === u.id ? null : el('div', { class: 'muted mono' }, u.id)),
     el('td', {}, u.groups.join(', '), u.groups.length ? el('div', {}, el('button', {
       title: 'Forget these, so that a sign-in that names no groups is accepted',
-      onclick: () => confirm(`Forget the groups ${u.label} had when they last signed in?`) &&
+      onclick: () => confirm(`Forget the groups ${called(u)} had when they last signed in?`) &&
         act(() => api('DELETE', 'users/' + encodeURIComponent(u.id) + '/groups')),
     }, 'Clear')) : null),
     el('td', {}, el('input', {
@@ -841,7 +864,7 @@ async function users() {
     el('td', {}, new Date(u.seen).toLocaleString()),
     el('td', { class: 'actions' }, el('button', {
       class: 'danger',
-      onclick: () => confirm(`Delete ${u.label}, with their ${u.agents} agents and ${u.secrets} secrets?`) &&
+      onclick: () => confirm(`Delete ${called(u)}, with their ${u.agents} agents and ${u.secrets} secrets?`) &&
         act(() => api('DELETE', 'users/' + encodeURIComponent(u.id))),
     }, 'Delete'))));
   return [
@@ -855,6 +878,31 @@ async function users() {
 
 function time(t) {
   return new Date(t).toLocaleTimeString();
+}
+
+async function settings() {
+  const now = await api('GET', 'settings');
+  const form = el('form', {
+    class: 'add',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const address = new FormData(e.target).get('address').trim();
+      act(async () => {
+        const set = await api('PUT', 'settings', { proxy_address: address });
+        status.proxy = set.proxy;
+        $('proxy-url').textContent = reachable(set.proxy);
+      });
+    },
+  },
+    el('h3', {}, 'Proxy address'),
+    el('label', { class: 'wide' }, 'The name or address, and port, that agents reach the proxy at',
+      el('input', { name: 'address', autocomplete: 'off', value: now.proxy_address, placeholder: 'skeep.example.com:3128' })),
+    el('div', {}, el('button', {}, 'Save')),
+    el('p', { class: 'wide muted' },
+      `The proxy listens on ${now.listens}. What is set here is what a new agent's instructions and the ` +
+      `top of this page show; it changes nothing the proxy does. Agents are now told ${reachable(now.proxy)}. ` +
+      'Leave it empty to show the address the proxy listens on.'));
+  return [form];
 }
 
 async function activity() {
