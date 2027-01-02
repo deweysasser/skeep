@@ -84,6 +84,9 @@ Things that are easy to get wrong here:
 - A destination is judged in one place, `destination` in `proxy.rs`, for a new connection and for an open one.
 - The policy can change under an open tunnel. `forward` asks `still_allowed` on every request; keep it first. A relay
   of raw bytes (passthrough, or an upgrade) has no request to judge, so it runs in a `select!` with `revoked`.
+- Every UI screen has an address (`/agents/NAME`, `/rules/ID`, ...). `is_page` in `manage.rs` serves the one page
+  for each, and `address`/`route` in `app.js` are the only two places that map state to a path and back; a new
+  screen goes in all three. Tables sort and filter on the page (`table` in `app.js`), never by asking the API.
 - The UI has no private endpoints and puts server data on the page as text only (`textContent`, never markup). The
   page's CSP allows no inline script.
 - A secret value never goes into an API answer, the audit log or the activity list. A CLI never takes one as an
