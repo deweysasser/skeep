@@ -86,7 +86,13 @@ asked for, and the same server may be reachable by another name or by its addres
   of what they are granted. Every clone it makes expires. A clone made by hand is not its to see
   or touch, and an agent that is a token's template cannot be given to another owner.
 - **Administrators** are users too: what they make is theirs. They also see and may change everything, and may
-  give an agent or a secret to another owner, including the system.
+  give an agent or a secret to another owner, including the system. An agent given to someone goes on doing
+  what it did: it keeps its token, its grants, its rules and its answer about public sites. The rules its old
+  owner made for it become the new owner's. What the new owner could not have set up themselves they may take
+  away and may not put back: a grant of a secret they do not hold, or a rule when they may not define network
+  access. A deny rule is not theirs to take away unless they may define network access; it becomes the system's.
+  Rules for a person or a group are about the owner, not the agent: the agent leaves its old owner's and comes
+  under its new owner's.
 - Someone new waits until an administrator admits them. Someone shut out cannot sign in; their agents go on
   working until they are deleted. Deleting a user deletes their agents, secrets and rules.
 - A user is known by the provider's subject. A store with users refuses to start under a different `issuer`.

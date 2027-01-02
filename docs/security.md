@@ -39,10 +39,11 @@ is trusted with everything: hiding a secret from an administrator is not a goal.
   template's whole access, up to what the template's owner may own: it can use up that person's agents. Nothing
   limits how fast it asks, and each clone it makes or deletes is a line in the audit log. It cannot be replaced,
   only deleted and made again.
-- An agent keeps its token when an administrator gives it to another owner, and when a clone is made
-  independent. Whoever held the token before still does, and from that moment it uses what the new owner grants and is
-  covered by the rules for the new owner and their groups. Replace the token (`agent token`) when that is not
-  wanted.
+- An agent given to another owner by an administrator goes on as it was, and so does a clone made
+  independent: the same token, grants and rules. Whoever held the token before still does. The new owner may
+  then have an agent that uses a secret they do not hold and reaches what they could not have allowed; they can
+  take those away and cannot add to them. Replace the token (`agent token`) when the old holder should lose it.
+  Once a person's secret is on an agent that is someone else's, only an administrator may change that secret.
 - Neither listener speaks TLS. An agent's token crosses the proxy listener in clear.
 - One agent can crowd the others: it can keep name lookups busy and fill the list of recent activity with its own.
 - A plain `http://` exchange that is under way is not cut short when the policy changes.

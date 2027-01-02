@@ -405,6 +405,8 @@ impl Store {
             ("secret", "owner", OWNER),
             ("secret", "shared", "INTEGER NOT NULL DEFAULT 0"),
             ("rule", "owner", OWNER),
+            // Whether it came to its owner with an agent that was given to them.
+            ("rule", "carried", "INTEGER NOT NULL DEFAULT 0"),
             ("user_", "admin", "INTEGER NOT NULL DEFAULT 0"),
             ("user_", "name", "TEXT"),
         ] {
@@ -1585,8 +1587,10 @@ impl Store {
         Ok(policy)
     }
 
-    /// Gives an agent to a user, or to the system with `None`. Grants of secrets the
-    /// new owner does not hold are dropped.
+    /// Gives an agent to a user, or to the system with `None`. The agent goes on
+    /// doing what it did: it keeps its token, its grants, its rules and its answer
+    /// about public addresses. What the new owner could not have set up
+    /// themselves they may take away and may not put back.
     ///
     /// # Errors
     ///
@@ -1637,29 +1641,25 @@ impl Store {
                 "UPDATE agent SET owner = ?2 WHERE name = ?1",
                 params![name, owner],
             )?;
-            // What it was granted was granted under its old owner. Nothing is kept
-            // for the new one that they do not hold; an administrator grants it
-            // again if it is meant to stay.
-            tx.execute(
-                "UPDATE grant_ SET by_admin = 0 WHERE agent = ?1",
-                params![name],
-            )?;
-            if let Some(before) = &before {
-                // The rules its old owner made for it were theirs to make, not the
-                // new owner's.
-                strip_from_rules(tx, name, Some(before))?;
-            }
-            // Its token is kept: the agent is running somewhere, and giving it
-            // to someone else, which only an administrator does, is meant to
-            // leave it running. Whoever has the token goes on using it, now
-            // with what the new owner grants. `rotate_agent_token` ends that.
-            if let Some(owner) = owner
-                && !may_rule(tx, owner)?
-            {
+            // The agent is to go on doing what it does. Nothing about it changes
+            // but whose it is: its token, its answer about public addresses, its
+            // grants and its rules all come with it.
+            //
+            // A grant of what the new owner does not hold becomes one that stays,
+            // as if the administrator doing this had made it. The new owner may
+            // take it away and may not make it again (`set_grants`).
+            if let Some(owner) = owner {
                 tx.execute(
-                    "UPDATE agent SET all_access = 2 WHERE name = ?1 AND all_access = 1",
-                    params![name],
+                    &format!(
+                        "UPDATE grant_ SET by_admin = 1 WHERE agent = ?1 AND secret IN ( \
+                             SELECT s.name FROM secret s WHERE NOT {})",
+                        held_by("?2")
+                    ),
+                    params![name, owner],
                 )?;
+            }
+            if let Some(before) = &before {
+                carry_rules(tx, name, before, owner)?;
             }
             Ok(())
         })?;
@@ -1988,7 +1988,7 @@ impl Store {
             if rules == Some(false) {
                 // What they decided while they were allowed to goes with the
                 // permission: their rules, and their agents' own yes on access. A no stays a no.
-                tx.execute("DELETE FROM rule WHERE owner = ?1", params![id])?;
+                drop_rules_of(tx, id)?;
                 tx.execute(
                     "UPDATE agent SET all_access = 2 WHERE owner = ?1 AND all_access = 1",
                     params![id],
@@ -2629,12 +2629,82 @@ fn demote(tx: &Connection, id: &str) -> Result<(), Error> {
         params![id],
     )?;
     if !may_rule(tx, id)? {
-        tx.execute("DELETE FROM rule WHERE owner = ?1", params![id])?;
+        drop_rules_of(tx, id)?;
         tx.execute(
             "UPDATE agent SET all_access = 2 WHERE owner = ?1 AND all_access = 1",
             params![id],
         )?;
     }
+    Ok(())
+}
+
+/// Gives the rules `before` made for agent `name` to its new owner, so that the
+/// agent goes on reaching what it reached. A rule that names other agents of
+/// `before` too is left to them, and the agent gets one like it of its own.
+///
+/// The new owner may delete a rule that came this way, and changes one only if
+/// they may define network access. Someone who may not define it is given no
+/// deny rule to delete: deleting one would widen what the agent reaches, so it
+/// becomes the system's.
+fn carry_rules(
+    tx: &Transaction<'_>,
+    name: &str,
+    before: &str,
+    owner: Option<&str>,
+) -> Result<(), Error> {
+    let trusted = match owner {
+        Some(owner) => may_rule(tx, owner)?,
+        None => true,
+    };
+    let rules: Vec<(i64, String)> = tx
+        .prepare("SELECT id, spec FROM rule WHERE owner = ?1 ORDER BY id")?
+        .query_map(params![before], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, spec) in rules {
+        let mut rule: RawRule = serde_json::from_str(&spec)
+            .map_err(|_| Error::Internal(anyhow!("rule {id} in the store is not valid")))?;
+        let Some(agents) = rule.agents.as_mut() else {
+            continue;
+        };
+        if !agents.iter().any(|a| a == name) {
+            continue;
+        }
+        let theirs = if trusted || rule.action == crate::config::RawAction::Allow {
+            owner
+        } else {
+            None
+        };
+        if agents.len() == 1 {
+            tx.execute(
+                "UPDATE rule SET owner = ?2, carried = 1 WHERE id = ?1",
+                params![id, theirs],
+            )?;
+            continue;
+        }
+        agents.retain(|a| a != name);
+        tx.execute(
+            "UPDATE rule SET spec = ?1 WHERE id = ?2",
+            params![to_json(&rule)?, id],
+        )?;
+        rule.agents = Some(vec![name.to_string()]);
+        tx.execute(
+            "INSERT INTO rule (spec, owner, carried) VALUES (?1, ?2, 1)",
+            params![to_json(&rule)?, theirs],
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes the rules a user made, when they may no longer define network
+/// access. A rule that came to them with an agent was not their decision: it is
+/// kept, as the system's, so that the agent goes on as it was and they no
+/// longer decide whether it does.
+fn drop_rules_of(tx: &Connection, id: &str) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM rule WHERE owner = ?1 AND carried = 0",
+        params![id],
+    )?;
+    tx.execute("UPDATE rule SET owner = NULL WHERE owner = ?1", params![id])?;
     Ok(())
 }
 
@@ -3650,7 +3720,9 @@ mod tests {
             .share_secret(&sys(), "sys-key", None, Some(&[]), None)
             .unwrap();
         assert!(policy.agent("ann-bot").unwrap().secrets.is_empty());
-        // An agent given to a user keeps only what that user holds.
+        // An agent given to a user keeps what it was granted. What the user does
+        // not hold stays as an administrator's grant, which they may take away
+        // and may not make again.
         store
             .update_agent(
                 &sys(),
@@ -3662,8 +3734,30 @@ mod tests {
         let policy = store
             .set_agent_owner(&sys(), "sys-bot", Some("ann"))
             .unwrap();
-        assert_eq!(store.agents(&ann).unwrap()[1].secrets, ["ann-key"]);
+        assert_eq!(
+            store.agents(&ann).unwrap()[1].secrets,
+            ["ann-key", "sys-key!"]
+        );
+        assert_eq!(policy.agent("sys-bot").unwrap().secrets.len(), 2);
+        let kept = ["ann-key".to_string(), "sys-key!".to_string()];
+        assert!(
+            store
+                .update_agent(&ann, "sys-bot", None, Some(&kept))
+                .is_ok()
+        );
+        let policy = store
+            .update_agent(&ann, "sys-bot", None, Some(&kept[..1]))
+            .unwrap();
         assert_eq!(policy.agent("sys-bot").unwrap().secrets.len(), 1);
+        for back in ["sys-key!", "sys-key"] {
+            let again = ["ann-key".to_string(), back.to_string()];
+            assert!(
+                store
+                    .update_agent(&ann, "sys-bot", None, Some(&again))
+                    .is_err(),
+                "{back}"
+            );
+        }
         // An administrator who is also a user owns what they make, and sees all.
         store
             .create_agent(&admin, "root-bot", Access::Yes, &["bob-key!".into()])
@@ -4449,6 +4543,150 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn an_agent_given_away_goes_on_as_it_was() {
+        let (dir, mut store, ann, bob) = peopled("given-away");
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let host = crate::net::Host::parse("nas.lan").unwrap();
+        let reaches = |policy: &Policy, bot: &str, port: u16| {
+            let agent = policy.agent(bot).unwrap();
+            !matches!(
+                policy.decide(&agent, &host, lan, port),
+                crate::policy::Decision::Deny(_)
+            )
+        };
+        let rule = |action, port: u16, agents: &[&str]| RawRule {
+            description: None,
+            action,
+            host: None,
+            cidr: Some("10.0.0.5/32".into()),
+            ports: Some(vec![port]),
+            agents: Some(agents.iter().map(|a| (*a).to_string()).collect()),
+            users: None,
+            groups: None,
+        };
+        // Ann may define network access and Bob may not.
+        store.update_user(&sys(), "ann", None, Some(true)).unwrap();
+        store
+            .create_agent(&ann, "ann-two", Access::Default, &[])
+            .unwrap();
+        store
+            .update_agent(
+                &ann,
+                "ann-bot",
+                Some(Access::Yes),
+                Some(&["ann-key:GET".into()]),
+            )
+            .unwrap();
+        let both = ["ann-bot", "ann-two"];
+        let (own, _) = store
+            .add_rule(&ann, &rule(RawAction::Allow, 443, &["ann-bot"]))
+            .unwrap();
+        let (shared, _) = store
+            .add_rule(&ann, &rule(RawAction::Allow, 8443, &both))
+            .unwrap();
+        let (deny, policy) = store
+            .add_rule(&ann, &rule(RawAction::Deny, 22, &["ann-bot"]))
+            .unwrap();
+        let token = policy.agent("ann-bot").unwrap().token.to_hex();
+
+        let policy = store
+            .set_agent_owner(&sys(), "ann-bot", Some("bob"))
+            .unwrap();
+        let moved = policy.agent("ann-bot").unwrap();
+        assert!(moved.all_access && moved.token.to_hex() == token);
+        assert!(reaches(&policy, "ann-bot", 443) && reaches(&policy, "ann-bot", 8443));
+        assert!(!reaches(&policy, "ann-bot", 22));
+        assert!(
+            reaches(&policy, "ann-two", 8443),
+            "the other agent keeps its rule"
+        );
+        // The grant of what Bob does not hold came too, as one that stays.
+        let shown = |store: &Store| {
+            let all = store.agents(&bob).unwrap();
+            all.into_iter().find(|a| a.name == "ann-bot").unwrap()
+        };
+        assert_eq!(shown(&store).secrets, ["ann-key:GET!"]);
+        assert_eq!(moved.secrets.len(), 1);
+
+        // Ann's rules no longer name it, and she decides nothing about it.
+        let hers = store.rules(&ann).unwrap();
+        assert_eq!(
+            names(&hers, |r| r.rule.agents.as_ref().unwrap()[0].as_str()),
+            ["ann-two"]
+        );
+        assert_eq!(hers[0].id, shared);
+        // Bob has the two allow rules, each naming his agent alone. The deny
+        // rule is the system's: he may not widen what the agent reaches.
+        let all = store.rules(&sys()).unwrap();
+        let of = |id: i64| all.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(of(own).owner.as_deref(), Some("bob"));
+        assert_eq!(of(deny).owner, None);
+        let his = store.rules(&bob).unwrap();
+        let his: Vec<&RuleView> = his.iter().filter(|r| r.mine).collect();
+        assert_eq!(his.len(), 2);
+        assert!(
+            his.iter()
+                .all(|r| r.rule.agents.as_deref().unwrap() == ["ann-bot"])
+        );
+        assert!(store.delete_rule(&bob, deny).is_err());
+        // He may not change one, or make another, and may take one away.
+        assert!(matches!(
+            store.put_rule(&bob, own, &rule(RawAction::Allow, 80, &["ann-bot"])),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(
+            store
+                .add_rule(&bob, &rule(RawAction::Allow, 80, &["ann-bot"]))
+                .is_err()
+        );
+        let policy = store.delete_rule(&bob, own).unwrap();
+        assert!(!reaches(&policy, "ann-bot", 443) && reaches(&policy, "ann-bot", 8443));
+        // The same of the grant: away, and not back.
+        let policy = store
+            .update_agent(&bob, "ann-bot", None, Some(&[]))
+            .unwrap();
+        assert!(policy.agent("ann-bot").unwrap().secrets.is_empty());
+        for back in ["ann-key:GET!", "ann-key:GET", "ann-key"] {
+            let again = [back.to_string()];
+            assert!(
+                store
+                    .update_agent(&bob, "ann-bot", None, Some(&again))
+                    .is_err(),
+                "{back}"
+            );
+        }
+
+        // Saying again that Bob may not define network access deletes nothing
+        // that came with the agent; it stops being his to delete.
+        let policy = store.update_user(&sys(), "bob", None, Some(false)).unwrap();
+        assert!(reaches(&policy, "ann-bot", 8443) && !reaches(&policy, "ann-bot", 22));
+        assert_eq!(
+            store.rules(&bob).unwrap().iter().filter(|r| r.mine).count(),
+            0
+        );
+
+        // Given to someone who may define it, the deny rule is theirs too.
+        store
+            .add_rule(&ann, &rule(RawAction::Deny, 25, &["ann-two"]))
+            .unwrap();
+        store.update_user(&sys(), "bob", None, Some(true)).unwrap();
+        let policy = store
+            .set_agent_owner(&sys(), "ann-two", Some("bob"))
+            .unwrap();
+        assert!(!reaches(&policy, "ann-two", 25) && reaches(&policy, "ann-two", 8443));
+        assert_eq!(
+            store.rules(&ann).unwrap().iter().filter(|r| r.mine).count(),
+            0
+        );
+        assert_eq!(
+            store.rules(&bob).unwrap().iter().filter(|r| r.mine).count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_clone_expires() {
         let (dir, mut store, ann, _) = peopled("clone-expires");
         let ((name, _), policy) = store
@@ -4794,7 +5032,7 @@ mod tests {
             .update_agent(&sys(), "ann-bot", Some(Access::Default), None)
             .unwrap();
 
-        // An agent given away leaves its old owner's rules, and keeps its token.
+        // An agent given away goes on as it was: its rule, its yes and its token.
         store.update_user(&sys(), "ann", None, Some(true)).unwrap();
         store
             .add_rule(&ann, &rule(allow, Some(&["ann-bot"]), None))
@@ -4807,9 +5045,11 @@ mod tests {
             .set_agent_owner(&sys(), "ann-bot", Some("bob"))
             .unwrap();
         let moved = policy.agent("ann-bot").unwrap();
-        assert!(!reaches(&policy, "ann-bot") && !moved.all_access);
+        assert!(reaches(&policy, "ann-bot") && moved.all_access);
         assert_eq!(moved.token.to_hex(), token);
-        assert!(store.rules(&sys()).unwrap().is_empty());
+        let rules = store.rules(&sys()).unwrap();
+        assert!(rules.len() == 1 && rules[0].owner.as_deref() == Some("bob"));
+        store.delete_rule(&sys(), rules[0].id).unwrap();
 
         // A grant the owner made is still the owner's after an administrator saves the list.
         store
