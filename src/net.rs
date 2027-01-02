@@ -108,6 +108,9 @@ pub fn parse_host_port(s: &str) -> Result<(Host, u16), String> {
 
 /// The most `*` one pattern may hold, which bounds the work of matching a name.
 const MAX_WILDCARDS: usize = 4;
+/// The most labels a pattern with `*` inside may have. Every pair of an agent's
+/// bindings is compared label by label each time the policy is built.
+const MAX_GLOB_LABELS: usize = 10;
 
 /// Which hosts something applies to: one host, every name under a domain, or the
 /// names that fit a pattern with `*` inside its labels.
@@ -162,11 +165,12 @@ impl HostPattern {
         // the last two labels would be a pattern across owners.
         if name.split('.').count() != labels.len()
             || labels.len() < 3
+            || labels.len() > MAX_GLOB_LABELS
             || labels.iter().rev().take(2).any(|l| l.contains('*'))
         {
             return Err(format!(
                 "{s:?}: a wildcard is allowed in any label but the last two, as in \
-                 \"api*.example.com\""
+                 \"api*.example.com\", in a name of at most {MAX_GLOB_LABELS} labels"
             ));
         }
         Ok(Self::Glob(labels))
@@ -615,6 +619,7 @@ mod tests {
         }
         assert!(!p("derp*.tailscale.com").matches(&h("10.0.0.1")));
         assert_eq!(p("Derp*.Tailscale.COM").to_string(), "derp*.tailscale.com");
+        assert!(p("x*.a.a.a.a.a.a.a.example.com").matches(&h("x1.a.a.a.a.a.a.a.example.com")));
         for bad in [
             "*.derp*.tailscale.com",
             "derp.tail*.com",
@@ -625,6 +630,7 @@ mod tests {
             "a*b*c*d*e*f.example.com",
             "derp *.tailscale.com",
             "derp*..tailscale.com",
+            "x*.a.a.a.a.a.a.a.a.example.com",
             "-*.tailscale.com",
             "1*.0.0.1",
         ] {

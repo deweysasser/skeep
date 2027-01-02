@@ -117,6 +117,11 @@ A binding's host and a rule's host are written one of three ways:
   not `derp7.x.example.com`. A label that is only `*` is exactly one label. The last two labels hold no `*`, a
   pattern holds at most four, and a leading `*.` cannot be combined with another.
 
+A pattern is as safe as the domain it ends in. Where anyone can register a name under that domain
+(`api*.co.uk`, `mybucket-*.s3.amazonaws.com`, `myorg-*.github.io`), a stranger can make a name that fits, and a
+secret bound to the pattern is sent there. Use a wildcard only under a domain whose every name is one owner's. A
+pattern with a `*` inside has at most ten labels.
+
 Two bindings that could write the same header on the same request are refused. With a `*` inside a label this
 check may refuse two patterns that no name fits both; write them apart.
 

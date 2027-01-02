@@ -185,14 +185,25 @@ function link(href, props, go, ...children) {
   }, ...children);
 }
 
+// Counts the screens asked for and the draws begun, so that an answer that comes
+// back after a later one was asked for is dropped, and not drawn over it.
+let entered = 0;
+let drawn = 0;
+
 // Draws the tabs and the screen for what is shown now.
 async function enter() {
+  const mine = ++entered;
   clearInterval(timer);
   $('message').textContent = '';
   $('tabs').replaceChildren(...Object.keys(views)
     .filter((v) => me.admin || !adminOnly.includes(v))
     .map((v) => link('/' + v.toLowerCase(), { class: v === tab ? 'on' : '' }, () => show(v), v)));
   await redraw();
+  // Someone went elsewhere meanwhile: the timer is theirs to set.
+  if (mine !== entered) return;
+  clearInterval(timer);
+  const marked = document.querySelector('#view tr.marked');
+  if (marked) marked.scrollIntoView({ block: 'center' });
   // The list is kept fresh, but not under someone who is marking text in it.
   if (tab === 'Activity') {
     timer = setInterval(() => { if (getSelection().isCollapsed) redraw(); }, 2000);
@@ -253,11 +264,15 @@ async function show(name, rule, draft) {
 async function redraw() {
   try {
     if (me.admin) people = await api('GET', 'users');
-    // Whoever is typing in a table's filter goes on typing in it.
+    const mine = ++drawn;
+    const screen = await views[tab]();
+    if (mine !== drawn) return;
+    // Whoever is typing in a table's filter goes on typing in it. Where they are in
+    // it is read now, after the wait, so that what they typed meanwhile is counted.
     const at = document.activeElement;
     const typing = at && at.dataset && at.dataset.filter
       ? { key: at.dataset.filter, start: at.selectionStart, end: at.selectionEnd } : null;
-    $('view').replaceChildren(...await views[tab]());
+    $('view').replaceChildren(...screen);
     sync();
     if (typing) {
       const again = [...document.querySelectorAll('#view input[data-filter]')]
@@ -293,7 +308,7 @@ const tables = {};
 // page and ask the server nothing.
 function table(head, rows) {
   if (!rows.length) return el('p', { class: 'muted' }, 'None yet.');
-  const key = `${tab}/${selected ? 'one' : 'all'}/${head.join('|')}`;
+  const key = `${tab}/${selected || ''}/${head.join('|')}`;
   const state = tables[key] || (tables[key] = { by: null, down: false, filter: '' });
   const body = el('tbody', {});
   const count = el('span', { class: 'muted' });
@@ -301,6 +316,9 @@ function table(head, rows) {
     const cell = row.cells[i];
     return cell ? (cell.dataset.sort || cell.textContent) : '';
   };
+  // What a row says, without its buttons: "Delete" is on every row.
+  const says = (row) => [...row.cells].filter((c) => !c.classList.contains('actions'))
+    .map((c) => c.textContent).join(' ').toLowerCase();
   const heads = head.map((h, i) => {
     if (!h) return el('th', {});
     return el('th', { class: 'sorts', title: 'Sort by this column', onclick: () => {
@@ -313,7 +331,8 @@ function table(head, rows) {
   });
   function draw() {
     const wanted = state.filter.trim().toLowerCase();
-    let shown = rows.filter((r) => !wanted || r.textContent.toLowerCase().includes(wanted));
+    // The row someone was sent to is shown whatever the filter says.
+    let shown = rows.filter((r) => !wanted || r.classList.contains('marked') || says(r).includes(wanted));
     if (state.by != null) {
       const sign = state.down ? -1 : 1;
       shown = [...shown].sort((a, b) => sign * value(a, state.by)
@@ -336,8 +355,12 @@ function table(head, rows) {
       }), count)
     : null;
   draw();
-  return el('div', { class: 'table' }, box,
+  const made = el('div', { class: 'table' }, box,
     el('table', {}, el('thead', {}, el('tr', {}, heads)), body));
+  // More rows, for a list that is fetched a page at a time: they are sorted and
+  // filtered with the rest.
+  made.add = (more) => { rows.push(...more); draw(); };
+  return made;
 }
 
 function field(label, props) {
@@ -486,7 +509,12 @@ async function agent(name) {
     el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete agent ${a.name}?`) &&
-        act(async () => { await api('DELETE', 'agents/' + a.name); selected = null; }),
+        act(async () => {
+          await api('DELETE', 'agents/' + a.name);
+          selected = null;
+          // Its address is of nothing now, and is not one to come back to.
+          history.replaceState(null, '', address());
+        }),
     }, 'Delete agent'));
 
   // Secrets: only the granted ones are listed; another is found by typing its name.
@@ -868,7 +896,11 @@ async function secret(name) {
     el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete secret ${s.name}? Agents lose it.`) &&
-        act(async () => { await api('DELETE', 'secrets/' + s.name); selected = null; }),
+        act(async () => {
+          await api('DELETE', 'secrets/' + s.name);
+          selected = null;
+          history.replaceState(null, '', address());
+        }),
     }, 'Delete secret'));
 
   const value = el('form', {
@@ -963,9 +995,11 @@ async function rules() {
         el('button', { class: 'danger', onclick: () => act(() => api('DELETE', 'rules/' + r.id)) }, 'Delete')]
       : el('span', { class: 'muted' }, 'set by an administrator'))));
 
-  // The rule being changed, as it is now; gone if someone deleted it meanwhile.
-  const old = editing && all.find((r) => r.id === editing.id && r.mine);
-  editing = old || null;
+  // The rule the address names, as it is now; gone if someone deleted it meanwhile.
+  // It stays named, and marked in the list, whether or not it is the caller's to
+  // change; the form changes it only when it is.
+  editing = (editing && all.find((r) => r.id === editing.id)) || null;
+  const old = editing && editing.mine ? editing : null;
   const was = old || (drafted && drafted.rule) || {};
   const choice = (value) => el('option', { selected: was.action === value }, value);
 
@@ -1049,15 +1083,15 @@ async function users() {
       onclick: () => confirm(`Forget the groups ${called(u)} had when they last signed in?`) &&
         act(() => api('DELETE', 'users/' + encodeURIComponent(u.id) + '/groups')),
     }, 'Clear')) : null),
-    el('td', {}, el('input', {
+    el('td', { 'data-sort': u.admitted ? 'yes' : 'no' }, el('input', {
       type: 'checkbox', checked: u.admitted, onchange: (e) => put(u, { admitted: e.target.checked }),
     })),
-    el('td', {}, el('input', {
+    el('td', { 'data-sort': u.rules ? 'yes' : 'no' }, el('input', {
       type: 'checkbox', checked: u.rules, onchange: (e) => put(u, { rules: e.target.checked }),
     })),
     el('td', {}, u.agents),
     el('td', {}, u.secrets),
-    el('td', {}, new Date(u.seen).toLocaleString()),
+    el('td', { 'data-sort': u.seen }, new Date(u.seen).toLocaleString()),
     el('td', { class: 'actions' }, el('button', {
       class: 'danger',
       onclick: () => confirm(`Delete ${called(u)}, with their ${u.agents} agents and ${u.secrets} secrets?`) &&
@@ -1147,7 +1181,7 @@ async function activity() {
 async function audit() {
   const PAGE = 200;
   const row = (a) => el('tr', {},
-    el('td', {}, new Date(a.time).toLocaleString()),
+    el('td', { 'data-sort': a.time }, new Date(a.time).toLocaleString()),
     el('td', {}, a.actor),
     el('td', {}, a.action),
     el('td', { class: 'mono' }, a.target),
@@ -1160,7 +1194,7 @@ async function audit() {
       $('message').textContent = '';
       try {
         last = await api('GET', `audit?limit=${PAGE}&before=${last[last.length - 1].id}`);
-        list.querySelector('tbody').append(...last.map(row));
+        list.add(last.map(row));
         older.hidden = last.length < PAGE;
       } catch (e) {
         $('message').textContent = e.message;
