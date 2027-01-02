@@ -97,6 +97,11 @@ Things that are easy to get wrong here:
   private one. Do not let a binding alone reach a private address.
 - A grant is the agent's owner's unless an administrator marks it as one that stays (`name!`, `by_admin`). Only
   those survive the owner no longer holding the secret; `prune_grants` removes the rest in every change.
+- Giving an agent to another owner (`set_agent_owner`) changes whose it is and nothing it does. Its token and
+  access stay; a grant the new owner does not hold becomes one that stays; the old owner's rules for it become
+  the new owner's (`carry_rules`, marked `rule.carried`), except a deny rule for someone who may not define
+  network access, which becomes the system's. The new owner can only narrow what came over. Do not add a step
+  here that takes something from the agent.
 - Whoever owns a secret decides where it is sent. `put_secret` therefore refuses an owner's change once the
   secret is on someone else's agent, and refuses a value from anyone but the owner for a user's secret.
 - What the policy says of a rule (`denied by rule N`, `rule N`) is the store's id (`Policy::numbered`), the one
