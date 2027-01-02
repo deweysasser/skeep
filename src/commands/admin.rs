@@ -110,6 +110,15 @@ pub enum AgentCommand {
         #[arg(long, conflicts_with = "secrets")]
         no_secrets: bool,
     },
+    /// Make a new agent that starts out set up as another is, and print its token,
+    /// which is shown once: the same owner, access, grants and rules. It is changed
+    /// apart from the original afterwards.
+    Copy {
+        /// The agent to copy.
+        from: String,
+        /// The name of the new agent.
+        name: String,
+    },
     /// Make a clone of an agent and print its token, which is shown once. A clone
     /// has its own name and token; its access, grants and rules are its
     /// template's, now and whenever the template changes.
@@ -906,6 +915,12 @@ impl AgentArgs {
                 let path = ApiArgs::named("agents", name)?;
                 let answer = api.call(Method::PUT, &path, Some(body.into())).await?;
                 show(ctx, api, &answer, |out, _| writeln!(out, "updated {name}"))
+            }
+            AgentCommand::Copy { from, name } => {
+                let path = format!("{}/copy", ApiArgs::named("agents", from)?);
+                let body = json!({ "name": name });
+                let answer = api.call(Method::POST, &path, Some(body)).await?;
+                show(ctx, api, &answer, |out, c| credentials(out, api, c))
             }
             AgentCommand::Clone {
                 template,
