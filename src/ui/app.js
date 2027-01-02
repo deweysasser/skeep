@@ -1027,8 +1027,11 @@ async function rules() {
   const old = editing && editing.mine ? editing : null;
   const was = old || (drafted && drafted.rule) || {};
   const choice = (value) => el('option', { selected: was.action === value }, value);
-  // The agents to pick from: the ones the caller sees, and any the rule already
-  // names that they do not, so that saving does not take those off it.
+  // The agents to pick from: the ones the caller sees, and any the rule or the
+  // draft names, so that a name the list does not have is shown and not dropped
+  // unseen. A rule someone may change names no agent hidden from them: a user's
+  // rule is about their own agents (the store keeps it so when an agent is given
+  // away), and an administrator sees every agent.
   const picks = [...new Set([...known.map((a) => a.name), ...(was.agents || [])])]
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
