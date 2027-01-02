@@ -107,7 +107,8 @@ Things that are easy to get wrong here:
   to manage.
 - A provisioner token is not a `Who`. `Manage::answer` sends it to `provisioned` before anything else, and the
   store's four functions for it (`provision`, `provisioned`, `unprovision`, `reissue`) each read its templates
-  again and check the agent against them before acting. Do not give it a `Who`, and do not add a route for it
+  again and check the agent against them before acting. It reaches only clones marked `provisioned`, which
+  always expire: a new token for a clone made by hand would be a credential that outlives it. Do not give it a `Who`, and do not add a route for it
   to `api`: a `Who` with no user and no admin flag sees everything (`scope`).
 - Only a clone expires. `expire_in` deletes those whose time has passed at the start of every change, when the
   store opens, and from the timer in `Manage::expire`; the policy is never built with one still in it after that.
