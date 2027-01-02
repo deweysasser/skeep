@@ -96,7 +96,7 @@ skeep agent set their-agent --secret 'billing:read!'   # the `!` makes a grant t
 ## Hand an agent or a secret to someone else
 
 ```bash
-skeep agent owner worker-1 'id'          # the agent gets a new token when it is taken from a user
+skeep agent owner worker-1 'id'          # the agent keeps its token; `agent token` replaces it
 skeep secret owner github system         # only a system secret can be shared
 ```
 
